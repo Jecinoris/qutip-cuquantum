@@ -106,6 +106,46 @@ The cuQuantum backend excels at simulating **large compound systems**.
 Its performance advantage comes from using tensor network algorithms on the GPU, which is most effective when the Hilbert space is composed of many smaller subsystems.
 For small, single-component systems, the overhead of GPU data transfers may make it slower than the default CPU-based solvers.
 
+What Solvers Do With Operators
+------------------------------
+cuDensityMat applies every factor of every term, identities included.
+So before a solve, and for ``e_ops``, the terms of the operators are simplified:
+
+* identities and terms that are zero are dropped;
+* factors that follow each other on the same subsystem are multiplied;
+* constant terms that act on a single subsystem are added up, one operator for each subsystem.
+
+Terms that act on several subsystems, such as couplings, keep one factor for each subsystem.
+
+Many Relaxation Channels
+------------------------
+Each collapse operator is applied by itself, on both sides of the density matrix.
+Channels of the same subsystem can instead be summed into one operator that acts on both sides at once.
+This is a choice for the user, and ``mesolve`` never makes it.
+Which form is faster depends on the model and the GPU, so try both.
+The operator of a subsystem with ``d`` levels has ``d**4`` entries, so preparing it takes longer as well.
+
+Sum the dissipators as matrices of the subsystem alone, then place the result on its modes:
+
+.. code-block:: python
+
+    from qutip_cuquantum import CuOperator
+
+    # The subsystems have N and M levels.
+    # jumps: collapse operators of the first one, N x N matrices with their rates included
+    dissipator = sum(
+        qutip.lindblad_dissipator(qutip.Qobj(jump, dtype="csr")) for jump in jumps
+    )
+
+    # The modes of a superoperator on [N, M] are N, M and again N, M.
+    combined = qutip.Qobj(
+        CuOperator(dissipator.to("csr").data, mode=(0, 2), hilbert_dims=(N, M, N, M)),
+        dims=[[[N, M], [N, M]], [[N, M], [N, M]]],
+    )
+    result = qutip.mesolve(H, rho0, times, c_ops=[combined, *other_c_ops])
+
+Adding dissipators that are ``CuOperator`` already keeps every term, so the channels stay separate.
+
 Multi-GPU and Multi-Node Execution
 ----------------------------------
 The ``WorkStream`` object can be configured with MPI for distributed execution across multiple GPUs on a single node or across multiple nodes in a cluster.

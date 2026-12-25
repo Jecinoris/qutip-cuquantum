@@ -214,6 +214,12 @@ This conversion is lazy — it happens at GPU execution time, not when
 constructing or converting the ``CuOperator``. So the dtype of the object
 stored inside the term determines GPU efficiency.
 
+**In solvers and for** ``e_ops`` **the stored type does not matter.** There
+the terms are simplified first, and each factor's storage is chosen from its
+matrix: usually by diagonals if only a few are occupied, and as a full matrix
+otherwise. The rest of this section applies to direct products such as
+``H @ rho``.
+
 Default dtypes of common operators
 -----------------------------------
 

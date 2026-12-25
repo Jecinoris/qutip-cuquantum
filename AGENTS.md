@@ -15,6 +15,7 @@ qutip_cuquantum/
 ├── state.py             # CuState — quantum state on GPU (pure & mixed)
 ├── qobjevo.pyx          # CuQobjEvo — Cython, time-dependent Hamiltonian wrapper
 ├── ode.py               # GPU ODE integrators (Vern7, Vern9, Tsit5) + Result class
+├── products.py          # Simplifies the terms of a system for the solvers
 ├── callable.py          # Wraps QuTiP callable coefficients for cuQuantum callbacks
 ├── mixed_dispatch.py    # Operator @ State dispatch (matmul registration)
 ├── utils.py             # Hilbert space utilities, Transform enum
@@ -90,9 +91,15 @@ with qutip_cuquantum.CuQuantumBackend(WorkStream()):
 ### `qobjevo.pyx` — CuQobjEvo (Cython)
 
 - `CuQobjEvo(QobjEvo)`: Wraps a time-dependent Hamiltonian for GPU.
-- Converts list-based QobjEvo into cuQuantum `Operator` with `CPUCallback` coefficients.
+- Converts list-based QobjEvo into cuQuantum `Operator` with `CPUCallback` coefficients, after simplifying its terms.
 - Key methods: `matmul_data(t, state)`, `expect_data(t, state)`.
 - Uses `prepare_action()` / `compute_action()` from cuQuantum.
+
+### `products.py` — Simplified Terms
+
+- `simplify(terms, dims)`: turns the terms of a `CuOperator` into `Product`s: no identities, no zeros, factors on the same modes multiplied, terms of one factor added up. Relaxation channels are not combined.
+- `place_identity`: a term that is a number times the identity goes into an operator on one mode.
+- `factor_arrays`: chooses the storage, by diagonals or as a full matrix, from the matrix itself.
 
 ### `ode.py` — Integrators
 
@@ -145,6 +152,7 @@ Tests are in `tests/` and use `pytest`. Key test files:
 | `test_state.py` | CuState creation, arithmetic, norms, traces, pure/mixed |
 | `test_solver.py` | sesolve, mesolve, mcsolve with constant and time-dependent Hamiltonians |
 | `test_mixed.py` | CuOperator @ CuState matmul dispatch |
+| `test_products.py` | Simplified terms: same action, no identities, storage |
 | `test_family.py` | QuTiP family entry point version reporting |
 | `test_mpi.py` | Multi-GPU distributed state assembly |
 
