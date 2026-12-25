@@ -8,70 +8,102 @@ the drives into memory that the graph reads. After it, the CPU waits once, for
 the step's error.
 """
 import math
-from functools import cache
+import re
+from functools import cache, cached_property
 
 import cupy as cp
 import cupyx
 import numpy as np
 
 from cuquantum.densitymat import (
-    GPUCallback, Operator, OperatorTerm, WorkStream
+    DenseMixedState, GPUCallback, Operator, OperatorTerm, WorkStream
 )
+from qutip.settings import settings
 
 from .products import (
-    append_product, elementary, factor_arrays, place_identity
+    append_product, elementary, factor_arrays, halve, place_identity
 )
 from .state import CuState
 
 __all__ = []
 
 
-def _weighted(weight, count):
-    return " + ".join(f"{weight}[{i}] * k{i}" for i in range(count))
+def _kernel(name, inputs, outputs, body, count, mirrored):
+    """
+    A kernel over all elements of a state, with ``count`` derivatives.
 
+    ``SUM(w)`` in the body stands for the derivatives times the weights ``w``.
+    If only half of the operator was applied, the derivative is ``k`` plus its
+    mirror image, ``n`` being the size of the density matrix.
+    """
+    def total(match):
+        term = "(k{0}[i] + conj(k{0}[m]))" if mirrored else "k{0}"
+        return "(" + " + ".join(
+            f"{match[1]}[{i}] * {term.format(i)}" for i in range(count)
+        ) + ")"
 
-def _inputs(*names, count):
-    return ", ".join([*names, *(f"T k{i}" for i in range(count))])
+    inputs = [
+        *inputs,
+        *(f"{'raw ' * mirrored}T k{i}" for i in range(count)), "int64 n",
+    ]
+    mirror = "ptrdiff_t m = i / n + (i % n) * n; " if mirrored else ""
+    return cp.ElementwiseKernel(
+        ", ".join(inputs), outputs,
+        mirror + re.sub(r"SUM\((\w+)\)", total, body),
+        name=f"qutip_cuquantum_{name}",
+    )
 
 
 @cache
-def _stage_kernel(count):
+def _stage_kernel(count, mirrored):
     """The state that a stage acts on. It also clears the stage's output."""
-    return cp.ElementwiseKernel(
-        _inputs("T y, raw T numbers, raw float64 a", count=count),
-        "T state, T out",
-        f"state = y + numbers[0].real() * ({_weighted('a', count)}); out = 0",
-        name="qutip_cuquantum_stage",
+    return _kernel(
+        "stage", ["T y", "raw T numbers", "raw float64 a"], "T state, T out",
+        "state = y + numbers[0].real() * SUM(a); out = 0", count, mirrored,
     )
 
 
 @cache
-def _end_kernel(count):
+def _end_kernel(count, mirrored):
     """The state after the step, and the square of each element's error."""
-    return cp.ElementwiseKernel(
-        _inputs(
-            "T y, raw T numbers, raw float64 b, raw float64 e",
-            "float64 atol, float64 rtol", count=count,
-        ),
+    return _kernel(
+        "end",
+        [
+            "T y", "raw T numbers", "raw float64 b", "raw float64 e",
+            "float64 atol", "float64 rtol",
+        ],
         "T state, float64 error",
-        f"""state = y + numbers[0].real() * ({_weighted('b', count)});
+        """state = y + numbers[0].real() * SUM(b);
         error = norm(
-            numbers[0].real() * ({_weighted('e', count)})
-            / (atol + rtol * abs(state))
+            numbers[0].real() * SUM(e) / (atol + rtol * abs(state))
         )""",
-        name="qutip_cuquantum_end",
+        count, mirrored,
     )
 
 
 @cache
-def _between_kernel(count):
+def _between_kernel(count, mirrored):
     """The state at a time inside the last step."""
-    return cp.ElementwiseKernel(
-        _inputs("T y, raw float64 b", count=count),
-        "T state",
-        f"state = y + {_weighted('b', count)}",
-        name="qutip_cuquantum_between",
+    return _kernel(
+        "between", ["T y", "raw float64 b"], "T state",
+        "state = y + SUM(b)", count, mirrored,
     )
+
+
+@cache
+def _square_kernel(mirrored):
+    """The square of each element of a derivative."""
+    return _kernel(
+        "square", ["T y", "raw float64 w"], "float64 square",
+        "square = norm(SUM(w))", 1, mirrored,
+    )
+
+
+_asymmetry = cp.ElementwiseKernel(
+    "T y, raw T x, int64 n", "float64 out",
+    "out = abs(y - conj(x[i / n + (i % n) * n]))",
+    name="qutip_cuquantum_asymmetry",
+)
 
 
 @cache
@@ -119,15 +151,15 @@ def _driven(modes, constant, drives, dims, dual, numbers, width):
     )
 
 
-def recordable_operator(system, numbers):
+def recordable_operator(parts, dims, dual, numbers):
     """
-    The cuDensityMat operator of a ``CuQobjEvo``, with the drives on the GPU.
+    The cuDensityMat operator for the parts of a ``CuQobjEvo``, with the
+    drives on the GPU.
 
     What acts on the same modes becomes one operator, its drives included.
     A drive on several modes goes into the smallest of its factors.
     """
-    dims, dual = system._modes, system.dual
-    width = len(system.parts) - 1
+    width = len(parts) - 1
     term, together = OperatorTerm(dtype="complex128"), {}
 
     def append(operators, coeff=1.):
@@ -140,7 +172,7 @@ def recordable_operator(system, numbers):
         return modes, elementary(offsets, array)
 
     # The constant part comes first, the drives count from 0 after it.
-    for index, (_, products) in enumerate(system.parts, -1):
+    for index, (_, products) in enumerate(parts, -1):
         for number, factors in place_identity(products, dims):
             if len(factors) == 1:
                 (modes, matrix), = factors
@@ -169,7 +201,7 @@ def recordable_operator(system, numbers):
         else:
             append([fixed(modes, constant)])
 
-    operator = Operator(system.hilbert_space_dims)
+    operator = Operator(dims[:len(dims) // 2] if dual else dims)
     operator.append(term)
     return operator
 
@@ -224,8 +256,8 @@ class RecordedRungeKutta:
 
     # Preparation
 
-    def _prepare(self, state):
-        """Allocate memory for states like this one and build the operator."""
+    def _allocate(self, state):
+        """Allocate memory for states like this one."""
         user = state._ctx
         # cuDensityMat's WorkStream usually has CUDA's default stream, which
         # cannot be recorded. A replay also uses the workspace that was there
@@ -240,7 +272,6 @@ class RecordedRungeKutta:
         # A replay writes to all memory that the recorded calls used, freed
         # or not. So temporary arrays come from a pool of their own.
         self._memory = cp.cuda.MemoryPool()
-        self._graphs = {}
 
         def new_state(ctx=self._ctx):
             new = type(state)(ctx, state.hilbert_space_dims, 1, "complex128")
@@ -254,23 +285,48 @@ class RecordedRungeKutta:
         self._error = cp.zeros(())
         self._error_on_cpu = cupyx.zeros_pinned(1)
         self._out = new_state(user)
-
-        # The step size, then the values of the drives at each stage.
-        self._drives = [coeff for coeff, _ in self.system.parts[1:]]
-        self._numbers_on_cpu = cupyx.zeros_pinned(
-            1 + self.stages * len(self._drives), "complex128"
-        )
-        self._numbers = cp.zeros_like(self._numbers_on_cpu)
+        self._size = math.prod(state.hilbert_space_dims)
         # Without parameters, every action would upload an empty array.
         self._no_parameters = cp.zeros((1, 1), order="F")
 
-        self._operator = recordable_operator(self.system, self._numbers)
-        self._operator.prepare_action(self._ctx, *self._ends)
         self._rows = [self._weights(row[:i]) for i, row in enumerate(self.a)]
         used = np.flatnonzero(np.abs(self.b) + np.abs(self.e))
         self._last_row = (
             used, cp.asarray(self.b[used]), cp.asarray(self.e[used])
         )
+        self._mirrored = None
+
+    def _build(self, mirrored):
+        """Build the operator, whole or half."""
+        system = self.system
+        parts = self._half if mirrored else system.parts
+        self._mirrored, self._graphs = mirrored, {}
+        # The step size, then the values of the drives at each stage.
+        self._drives = [coeff for coeff, _ in parts[1:]]
+        self._numbers_on_cpu = cupyx.zeros_pinned(
+            1 + self.stages * len(self._drives), "complex128"
+        )
+        self._numbers = cp.zeros_like(self._numbers_on_cpu)
+        self._operator = recordable_operator(
+            parts, system._modes, system.dual, self._numbers
+        )
+        self._operator.prepare_action(self._ctx, *self._ends)
+
+    @cached_property
+    def _half(self):
+        """Half of the system, or None if it does not come in pairs."""
+        return halve(self.system.parts, self.system._modes)
+
+    def _can_mirror(self, state):
+        """
+        Whether half the operator is enough: the initial state is Hermitian,
+        and then it stays so because the system comes in pairs.
+        """
+        if not self.system.dual or not isinstance(state, DenseMixedState):
+            return False
+        _asymmetry(state.storage, state.storage, self._size, self._errors)
+        tolerance = settings.core["atol"]
+        return self._errors.max() <= tolerance and self._half is not None
 
     @staticmethod
     def _weights(row):
@@ -323,9 +379,9 @@ class RecordedRungeKutta:
         y, k = self._ends[start], self._stages_from(start)
         for stage in stages:
             used, weights = self._rows[stage]
-            _stage_kernel(len(used))(
+            _stage_kernel(len(used), self._mirrored)(
                 y.storage, self._numbers, weights,
-                *(k[i].storage for i in used),
+                *(k[i].storage for i in used), self._size,
                 self._stage_state.storage, k[stage].storage,
             )
             self._act(stage, self._stage_state, k[stage])
@@ -338,9 +394,9 @@ class RecordedRungeKutta:
             self._act(0, y, k[0])
         self._do_stages(range(1, self.steps), start)
         used, b, e = self._last_row
-        _end_kernel(len(used))(
+        _end_kernel(len(used), self._mirrored)(
             y.storage, self._numbers, b, e, self.atol, self.rtol,
-            *(k[i].storage for i in used),
+            *(k[i].storage for i in used), self._size,
             self._ends[1 - start].storage, self._errors,
         )
         _total(self._errors, out=self._error)
@@ -361,7 +417,7 @@ class RecordedRungeKutta:
         self._shape, state = state.shape, state.base
         layout = type(state), state.hilbert_space_dims, state._ctx
         if layout != self._layout:
-            self._prepare(state)
+            self._allocate(state)
             self._layout = layout
         self._error_message = None
         self._t = self._t_prev = self._t_front = t
@@ -372,6 +428,9 @@ class RecordedRungeKutta:
         with device, stream:
             self._ends[0].storage[:] = state.storage
             self._out.storage[:] = state.storage
+            mirrored = bool(self._can_mirror(self._ends[0]))
+            if mirrored != self._mirrored:
+                self._build(mirrored)
             self._dt_safe = self.first_step or self._first_step(t)
             if self.first_same_as_last and self.first_step:
                 self._first_derivative(t)
@@ -401,7 +460,11 @@ class RecordedRungeKutta:
             norm = 1
 
         def estimate(derivative, default):
-            size = float(cp.linalg.norm(derivative.storage))
+            _square_kernel(self._mirrored)(
+                y.storage, cp.ones(1), derivative.storage, self._size,
+                self._errors,
+            )
+            size = math.sqrt(_total(self._errors))
             if size < self.atol * 1e-6:
                 return default
             return (
@@ -413,8 +476,9 @@ class RecordedRungeKutta:
             tolerance * math.factorial(order)
         )**(1 / (order + 1)))
         # An arbitrary small fraction of the step.
-        cp.add(
-            y.storage, dt / 100 * first.storage, out=self._stage_state.storage
+        _between_kernel(1, self._mirrored)(
+            y.storage, cp.full(1, dt / 100), first.storage, self._size,
+            self._stage_state.storage,
         )
         self._set_numbers(t + dt / 100, 0, [1])
         self._write_numbers()
@@ -481,9 +545,10 @@ class RecordedRungeKutta:
         tau = (t - self._t_prev) / self._dt
         powers = tau ** np.arange(1, self.bi.shape[1] + 1)
         weights = self._dt * (self.bi @ powers)
-        _between_kernel(self.stages)(
+        _between_kernel(self.stages, self._mirrored)(
             self._ends[start].storage, cp.asarray(weights),
-            *(k.storage for k in self._stages_from(start)), self._out.storage,
+            *(k.storage for k in self._stages_from(start)), self._size,
+            self._out.storage,
         )
 
     def integrate(self, t, step=False):

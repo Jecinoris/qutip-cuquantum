@@ -7,6 +7,7 @@ from cuquantum.densitymat import (
 )
 from qutip_cuquantum import CuOperator, CuQobjEvo, CuState
 from qutip_cuquantum.operator import ProdTerm, Term
+from qutip_cuquantum.products import halve
 from qutip_cuquantum.utils import Transform
 
 from utils import random_CuOperator
@@ -242,3 +243,85 @@ def test_callbacks_are_left_alone():
         + np.kron(np.eye(2), np.diag(range(4)))
     ) @ state
     np.testing.assert_allclose(out.to_array(), expected, atol=1e-12)
+
+
+def paired_systems():
+    """Equations that keep a density matrix Hermitian, term by term."""
+    dims = (3, 4)
+    a, b = on(0, qutip.destroy(3), dims), on(1, qutip.destroy(4), dims)
+    H = a.dag() * a + 2 * b.dag() * b + 0.1 * (a * b.dag() + a.dag() * b)
+    x, times = b + b.dag(), np.linspace(0, 2, 50)
+
+    def L(H, c_ops=()):
+        return qutip.liouvillian(qutip.QobjEvo(H, tlist=times), c_ops)
+
+    yield "constant", L(H, [0.3 * b, 0.2 * a])
+    yield "two operators in one channel", L(H, [0.3 * b + 0.2 * a])
+    yield "loss in H", L(H - 0.1j * b.dag() * b, [0.3 * b])
+    yield "function", L([H, [x, lambda t: np.cos(t)]], [0.3 * b])
+    yield "complex functions", L([
+        H, [b, lambda t: np.exp(-1j * t)], [b.dag(), lambda t: np.exp(1j * t)]
+    ])
+    yield "drive without its adjoint", L([H, [b, lambda t: np.exp(-1j * t)]])
+    yield "real array", L([H, [x, np.cos(times)]], [0.3 * b])
+    yield "complex array", L([
+        H, [b, np.exp(-1j * times)], [b.dag(), np.exp(1j * times)]
+    ])
+    yield "sum of functions", L([
+        H, [b, qutip.coefficient(lambda t: np.exp(-1j * t))
+            + qutip.coefficient(np.cos(times), tlist=times)]
+    ])
+    signs = qutip.Qobj(np.diag([1., -1., 1.]))
+    yield "dephasing", L(H, [0.3 * on(0, signs, dims)])
+
+
+def unpaired_systems():
+    """The last ones do not keep it Hermitian, the first one is not seen."""
+    dims = (3, 4)
+    a, b = on(0, qutip.destroy(3), dims), on(1, qutip.destroy(4), dims)
+    H, times = a.dag() * a + b.dag() * b, np.linspace(0, 2, 50)
+    drive = qutip.coefficient(np.exp(-1j * times), tlist=times)
+    almost = qutip.coefficient(np.exp(1j * times) * (1 + 1e-7), tlist=times)
+    assert drive.conj() == almost
+
+    yield "rate depends on time", qutip.liouvillian(
+        H, [qutip.QobjEvo([b, lambda t: np.sin(t)])]
+    )
+    yield "one side only", qutip.liouvillian(H) + qutip.spre(b + b.dag())
+    yield "counting", qutip.liouvillian(H, [0.3 * b], chi=[0.8])
+    yield "damaged", qutip.liouvillian(H) + 1.01j * qutip.sprepost(b, b.dag())
+    yield "arrays that almost match", (
+        -1j * qutip.QobjEvo([qutip.spre(b), drive])
+        + 1j * qutip.QobjEvo([qutip.spost(b.dag()), almost])
+    )
+
+
+@pytest.mark.parametrize("name", [
+    "constant", "two operators in one channel", "loss in H", "function",
+    "complex functions", "drive without its adjoint", "real array",
+    "complex array", "sum of functions", "dephasing",
+])
+def test_half_and_its_mirror_image(name):
+    system = CuQobjEvo(qutip.QobjEvo(dict(paired_systems())[name]))
+    state = random_state((3, 4), ket=False)
+    state = CuState(qutip.core.data.Dense(state + state.conj().T), (3, 4))
+    whole = system.matmul_data(0.3, state).to_array()
+
+    half = CuQobjEvo(qutip.QobjEvo(dict(paired_systems())[name]))
+    half.parts = halve(system.parts, system._modes)
+    count = [
+        sum(len(products) for _, products in each.parts)
+        for each in (system, half)
+    ]
+    assert count[1] < count[0]
+    found = half.matmul_data(0.3, state).to_array()
+    np.testing.assert_allclose(found + found.conj().T, whole, atol=1e-12)
+
+
+@pytest.mark.parametrize("name", [
+    "rate depends on time", "one side only", "counting", "damaged",
+    "arrays that almost match",
+])
+def test_no_half_without_all_mirror_images(name):
+    system = CuQobjEvo(qutip.QobjEvo(dict(unpaired_systems())[name]))
+    assert halve(system.parts, system._modes) is None

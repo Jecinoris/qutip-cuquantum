@@ -100,6 +100,7 @@ with qutip_cuquantum.CuQuantumBackend(WorkStream()):
 
 - `simplify(terms, dims)`: turns the terms of a `CuOperator` into `Product`s: no identities, no zeros, factors on the same modes multiplied, terms of one factor added up. Relaxation channels are not combined.
 - `place_identity`: a term that is a number times the identity goes into an operator on one mode.
+- `halve`: half of a superoperator, if every product has its mirror image. Coefficients are compared by QuTiP's marks, arrays entry by entry, and never evaluated.
 - `factor_arrays`: chooses the storage, by diagonals or as a full matrix, from the matrix itself.
 
 ### `ode.py` — Integrators
@@ -116,6 +117,7 @@ with qutip_cuquantum.CuQuantumBackend(WorkStream()):
 - Each solver makes its own `WorkStream`: a recording needs a stream other than CUDA's default, and a workspace that nothing else replaces.
 - Rules for anything that is recorded: no wait for the GPU, no copy from CPU memory that is not kept, temporary arrays only from the solver's own memory pool, matrices stored in full or by the main diagonal and its neighbours.
 - The CPU writes the step size and the drives' values into `_numbers_on_cpu`; GPU callbacks add the drives into the operators. The time passed to cuDensityMat is the index of the stage.
+- Half the operator is used if the initial state is Hermitian and `halve` finds the pairs. The kernels then add the mirror image of each derivative.
 - cuDensityMat's documentation does not say that an action can be recorded. `test_recorded.py` compares replays with ordinary calls for each kind of operator; run it on every new version of cuDensityMat.
 
 ### `callable.py` — Coefficient Wrapping
@@ -163,7 +165,7 @@ Tests are in `tests/` and use `pytest`. Key test files:
 | `test_recorded.py` | Recorded steps against QuTiP's loop, for each method and kind of operator |
 | `test_solver.py` | sesolve, mesolve, mcsolve with constant and time-dependent Hamiltonians |
 | `test_mixed.py` | CuOperator @ CuState matmul dispatch |
-| `test_products.py` | Simplified terms: same action, no identities, storage |
+| `test_products.py` | Simplified terms: same action, no identities, storage, half and its mirror image |
 | `test_family.py` | QuTiP family entry point version reporting |
 | `test_mpi.py` | Multi-GPU distributed state assembly |
 

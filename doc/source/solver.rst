@@ -127,6 +127,12 @@ So before a solve, and for ``e_ops``, the terms of the operators are simplified:
 
 Terms that act on several subsystems, such as couplings, keep one factor for each subsystem.
 
+``mesolve`` also applies only half of the operator when the other half is its mirror image, and adds the mirror image of the result.
+This needs a Hermitian initial state, and an equation whose every term ``c * A @ rho @ B.dag()`` comes with ``conj(c) * B @ rho @ A.dag()``.
+A Hamiltonian with constant collapse operators, drives included, always does.
+It is checked before the solve, and there is nothing to set.
+Drives are compared without calling them: ``coeff`` and ``coeff.conj()`` are recognized, but a relaxation rate that depends on time is not, and then the whole operator is applied.
+
 Many Relaxation Channels
 ------------------------
 Each collapse operator is applied by itself, on both sides of the density matrix.

@@ -85,19 +85,21 @@ def system(name):
     }[name]())
 
 
-def initial(rhs):
+def initial(rhs, hermitian=True):
     state = qutip.tensor(
         (qutip.basis(2, 0) + qutip.basis(2, 1)).unit(), qutip.basis(6, 1)
     )
-    state = state.proj() if rhs.issuper else state
+    if rhs.issuper:
+        other = state if hermitian else qutip.basis(DIMS, [1, 2])
+        state = state * other.dag()
     return CuState(state.to("dense").data, tuple(DIMS))
 
 
-def integrators(rhs, method, **options):
+def integrators(rhs, method, hermitian=True, **options):
     """QuTiP's loop and the recorded one, both at the start."""
     both = [kind(rhs, OPTIONS | options) for kind in METHODS[method]]
     for integrator in both:
-        integrator.set_state(0., initial(rhs))
+        integrator.set_state(0., initial(rhs, hermitian))
     assert isinstance(both[1]._ode_solver, RecordedRungeKutta)
     return both
 
@@ -125,13 +127,20 @@ NAMES = [
 ]
 
 
-@method
 @pytest.mark.parametrize("name", NAMES)
-def test_same_as_qutip(method, name):
+@pytest.mark.parametrize(["method", "hermitian"], [
+    *((method, True) for method in METHODS), ("CuTsit5", False)
+])
+def test_same_as_qutip(method, name, hermitian):
     # QuTiP's loop makes ordinary calls, so this also compares each kind of
     # operator between a replay and an ordinary call.
-    both = integrators(system(name), method, max_step=0.2)
+    rhs = system(name)
+    both = integrators(rhs, method, hermitian, max_step=0.2)
     check_same(both, np.linspace(0, 1.4, 11)[1:])
+    # Half the operator, except for kets and a rate that depends on time.
+    assert both[1]._ode_solver._mirrored == (
+        hermitian and rhs.issuper and name != "loss with a drive"
+    )
     # From both ends of a step, and the stages between them.
     recordings = replayed(both[1])
     assert recordings == [True] * (2 if method == "CuTsit5" else 4)
@@ -192,6 +201,16 @@ def test_start_again(method):
         each.set_state(1., other)
     check_same((old, new), [1.5, 2, 5])
     assert graphs and graphs.items() <= new._ode_solver._graphs.items()
+
+
+def test_half_depends_on_the_initial_state():
+    rhs = system("loss, drive")
+    old, new = integrators(rhs, "CuVern7")
+    for hermitian in (True, False, True):
+        for each in (old, new):
+            each.set_state(0., initial(rhs, hermitian))
+        assert new._ode_solver._mirrored == hermitian
+        check_same((old, new), [0.5, 1.5])
 
 
 def test_two_solvers_take_turns():

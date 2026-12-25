@@ -12,6 +12,10 @@ from scipy import sparse
 
 from cuquantum.densitymat import DenseOperator, MultidiagonalOperator
 from qutip.core import data as _data
+from qutip.core.cy.coefficient import (
+    ConjCoefficient, ConstantCoefficient, FunctionCoefficient,
+    InterCoefficient, StrFunctionCoefficient
+)
 
 from .operator import _oper_to_array
 from .utils import Transform
@@ -172,6 +176,112 @@ def place_identity(products, dims):
             return products
     identity = sparse.eye_array(dims[0], dtype=complex, format="csr")
     return [*products, Product(scale, [((0,), identity)])]
+
+
+def _mirror(product, dims):
+    """
+    The product that does the same on the other side of a density matrix:
+    ``c * A @ rho @ B.dag()`` becomes ``conj(c) * B @ rho @ A.dag()``.
+    """
+    N = len(dims) // 2
+    return _sorted(Product(product.number.conjugate(), [
+        reorder(
+            [(mode + N) % (2 * N) for mode in modes], matrix.conj(), dims
+        )
+        for modes, matrix in product.factors
+    ]))
+
+
+def _sorted(product):
+    """The factors by their modes, if they can change places."""
+    modes = [mode for modes, _ in product.factors for mode in modes]
+    if len(set(modes)) < len(modes):
+        return product
+    return Product(
+        product.number, sorted(product.factors, key=lambda factor: factor[0])
+    )
+
+
+def _same_product(first, second):
+    """
+    Whether two products are equal up to rounding, however their numbers are
+    spread over the factors.
+    """
+    if [modes for modes, _ in first.factors] != [
+        modes for modes, _ in second.factors
+    ]:
+        return False
+    number = first.number
+    for (_, a), (_, b) in zip(first.factors, second.factors):
+        ratio = (b.conj() * a).sum() / (b.conj() * b).sum()
+        if abs(a - ratio * b).max() > 1e-12 * abs(a).max():
+            return False
+        number = number * ratio
+    return abs(number - second.number) <= 1e-12 * abs(number)
+
+
+def _same_drive(f, g):
+    """
+    Whether QuTiP's coefficients are the same function. They are not
+    evaluated. QuTiP's own comparison accepts small differences in arrays.
+    """
+    if f is g:
+        return True
+    if type(f) is not type(g):
+        return False
+    if isinstance(f, ConjCoefficient):
+        return _same_drive(f.conj(), g.conj())
+    if isinstance(f, InterCoefficient):
+        return all(map(np.array_equal, f.__reduce__()[1], g.__reduce__()[1]))
+    exact = FunctionCoefficient, StrFunctionCoefficient, ConstantCoefficient
+    return isinstance(f, exact) and f == g
+
+
+def halve(parts, dims):
+    """
+    Half of a superoperator, for density matrices that are Hermitian.
+
+    ``parts`` are pairs of a coefficient and its products. If every product
+    has its mirror image among them, adding the mirror image of the result
+    makes up for one product of each pair. A product that is its own mirror
+    image keeps half its number. Returns None if any product has no mirror.
+    """
+    rest = [
+        (i, _sorted(product))
+        for i, (_, products) in enumerate(parts) for product in products
+    ]
+    kept = [[] for _ in parts]
+    while rest:
+        i, product = rest.pop()
+        coeff, mirror = parts[i][0], _mirror(product, dims)
+        coeff = None if coeff is None else coeff.conj()
+
+        def is_mirror(j, other):
+            return (
+                _same_drive(coeff, parts[j][0])
+                and _same_product(mirror, other)
+            )
+
+        if is_mirror(i, product):
+            kept[i].append(Product(product.number / 2, product.factors))
+            continue
+        for at, (j, other) in enumerate(rest):
+            if is_mirror(j, other):
+                break
+        else:
+            return None
+        del rest[at]
+        # The one that acts on the ket side, if only one of them does.
+        on_bra = all(
+            mode < len(dims) // 2
+            for modes, _ in product.factors for mode in modes
+        )
+        i, product = (j, other) if on_bra else (i, product)
+        kept[i].append(product)
+    return [
+        (coeff, products) for (coeff, _), products in zip(parts, kept)
+        if coeff is None or products
+    ]
 
 
 def factor_arrays(modes, matrices, dims, dual, recorded=False):
