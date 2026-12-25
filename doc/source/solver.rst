@@ -194,6 +194,15 @@ Time-Dependent Systems
 Time-dependent systems can be defined in two ways in QuTiP: as a list of ``[Operator, Coefficient]`` pairs or as a function that returns a ``Qobj`` at a given time ``t``.
 
 * **Coefficient pairs**: This format is supported and works well with the backend.
+  New ``args`` only change the coefficients, so one solver can be used for many runs, or for a drive made of pieces, and it is prepared once:
+
+  .. code-block:: python
+
+      H = qutip.QobjEvo([H0, [Hd, lambda t, A: A * np.cos(w * t)]], args={"A": 0})
+      solver = qutip.MESolver(H, c_ops)
+      solver.start(rho0, 0)
+      for t, A in pieces:
+          rho = solver.step(t, args={"A": A})
 
 * **Function-based `f(t) -> Qobj`**: This format works but is slower, because its steps cannot be recorded, and inefficient if not constructed carefully.
   For best performance, the function should return a time-dependent operator defined on the **smallest possible Hilbert space**.

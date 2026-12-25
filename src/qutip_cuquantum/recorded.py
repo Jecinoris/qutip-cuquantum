@@ -152,15 +152,15 @@ def _driven(modes, constant, drives, dims, dual, numbers, width):
     )
 
 
-def recordable_operator(parts, dims, dual, numbers):
+def recordable_operator(constant, driven, dims, dual, numbers):
     """
-    The cuDensityMat operator for the parts of a ``CuQobjEvo``, with the
-    drives on the GPU.
+    A cuDensityMat operator with the drives on the GPU. ``constant`` are the
+    products without a coefficient, ``driven`` a list of them for each drive.
 
     What acts on the same modes becomes one operator, its drives included.
     A drive on several modes goes into the smallest of its factors.
     """
-    width = len(parts) - 1
+    width = len(driven)
     term, together = OperatorTerm(dtype="complex128"), {}
 
     def append(operators, coeff=1.):
@@ -172,8 +172,8 @@ def recordable_operator(parts, dims, dual, numbers):
         )
         return modes, elementary(offsets, array)
 
-    # The constant part comes first, the drives count from 0 after it.
-    for index, (_, products) in enumerate(parts, -1):
+    # The drives count from 0, and the constant part is before them.
+    for index, products in enumerate([constant, *driven], -1):
         for number, factors in place_identity(products, dims):
             if len(factors) == 1:
                 (modes, matrix), = factors
@@ -300,23 +300,28 @@ class RecordedRungeKutta:
     def _build(self, mirrored):
         """Build the operator, whole or half."""
         system = self.system
-        parts = self._half if mirrored else system.parts
+        products = self._half if mirrored else [p for _, p in system.parts]
         self._mirrored, self._graphs = mirrored, {}
+        # Which parts of the system are drives with something to act on.
+        self._drives = [i for i, p in enumerate(products) if i and p]
         # The step size, then the values of the drives at each stage.
-        self._drives = [coeff for coeff, _ in parts[1:]]
         self._numbers_on_cpu = cupyx.zeros_pinned(
             1 + self.stages * len(self._drives), "complex128"
         )
         self._numbers = cp.zeros_like(self._numbers_on_cpu)
         self._operator = recordable_operator(
-            parts, system._modes, system.dual, self._numbers
+            products[0], [products[i] for i in self._drives],
+            system._modes, system.dual, self._numbers,
         )
         with kept_kernels(self._ctx.device_id):
             self._operator.prepare_action(self._ctx, *self._ends)
 
     @cached_property
     def _half(self):
-        """Half of the system, or None if it does not come in pairs."""
+        """
+        Half of the system's products, or None if they do not come in pairs.
+        New arguments do not change that: pairs have the same arguments.
+        """
         return halve(self.system.parts, self.system._modes)
 
     def _can_mirror(self, state):
@@ -440,11 +445,12 @@ class RecordedRungeKutta:
 
     def _set_numbers(self, t, dt, stages):
         numbers, width = self._numbers_on_cpu, len(self._drives)
+        drives = [self.system.parts[i][0] for i in self._drives]
         numbers[0] = dt
         for stage in stages if width else ():
             time = t + self.c[stage] * dt
             at = 1 + stage * width
-            numbers[at:at + width] = [drive(time) for drive in self._drives]
+            numbers[at:at + width] = [drive(time) for drive in drives]
 
     def _first_derivative(self, t):
         self._set_numbers(t, 0, [0])

@@ -203,6 +203,34 @@ def test_start_again(method):
     assert graphs and graphs.items() <= new._ode_solver._graphs.items()
 
 
+@method
+@pytest.mark.parametrize("ket", [True, False])
+def test_new_arguments_between_steps(method, ket):
+    """A drive in pieces needs one solver, and its recordings stay valid."""
+    a, b = operators()
+    H = qutip.QobjEvo([
+        2 * a.dag() * a + 0.4 * (a * b.dag() + a.dag() * b),
+        [b, lambda t, A: A * np.exp(3j * t)],
+        [b.dag(), lambda t, A: np.conj(A) * np.exp(-3j * t)],
+    ], args={"A": 0.})
+    rhs = -1j * H if ket else qutip.liouvillian(H, [0.3 * b])
+    both = integrators(rhs, method, max_step=0.1)
+    solver = both[1]._ode_solver
+    check_same(both, [0.5])
+    parts = solver._operator, dict(solver._graphs)
+    assert any(replayed(both[1]))
+    for i, amplitude in enumerate([0.7, -0.4j, 0.2 + 0.5j], 1):
+        for each in both:
+            each.arguments({"A": amplitude})
+        check_same(both, [0.5 * i + 0.25, 0.5 * i + 0.5])
+    assert solver._operator is parts[0]
+    assert solver._mirrored == (not ket)
+    assert all(
+        solver._graphs[key] is graph
+        for key, graph in parts[1].items() if graph is not None
+    )
+
+
 def test_half_depends_on_the_initial_state():
     rhs = system("loss, drive")
     old, new = integrators(rhs, "CuVern7")
@@ -291,6 +319,36 @@ def test_solvers(method, ket):
         np.testing.assert_allclose(
             found.data.to_array(), wanted.full(), atol=1e-7
         )
+
+
+def test_solver_with_new_arguments():
+    a, b = (qutip.Qobj(op.to("dense")) for op in operators())
+    H = qutip.QobjEvo(
+        [b.dag() * b, [b + b.dag(), lambda t, A: A * np.cos(t)]],
+        args={"A": 1.},
+    )
+    psi, times = qutip.basis(DIMS, [1, 0]).to("dense"), np.linspace(0, 2, 5)
+    options = {
+        "atol": 1e-10, "rtol": 1e-8, "nsteps": 10000, "progress_bar": "",
+        "store_states": True,
+    }
+
+    def run(method):
+        """The states of two runs, then of steps with other amplitudes."""
+        solver = qutip.MESolver(
+            H, [0.2 * b], options=options | {"method": method}
+        )
+        for amplitude in (0.3, 0.8):
+            yield from solver.run(psi, times, args={"A": amplitude}).states
+        solver.start(psi, 0)
+        for t, amplitude in ((1, 0.5), (2, -0.5)):
+            yield solver.step(t, args={"A": amplitude})
+
+    qutip_cuquantum.set_as_default(reverse=True)
+    expected = [state.full() for state in run("vern9")]
+    with qutip_cuquantum.CuQuantumBackend(WorkStream()):
+        found = [state.data.to_array() for state in run("CuVern7")]
+    np.testing.assert_allclose(found, expected, atol=1e-7)
 
 
 def test_operator_as_state():

@@ -130,9 +130,10 @@ operand is ``CuOperator``, the result will not be ``CuOperator`` either.
 
     H = sx & n_cu   # sx is implicitly converted to CuOperator; result is CuOperator
 
-**Pitfall:** ``CuOperator`` only supports square matrices. Implicit conversion
-of a rectangular object (e.g., a ket) fails with
-``ValueError("Rectangular CuOperator are not supported")``.
+``CuOperator`` only supports square matrices. A product with a rectangular
+``Dense`` or ``CSR`` object, such as a ket, is computed on the GPU, and the
+result is ``Dense``. Any other implicit conversion of a rectangular object
+fails with ``ValueError("Rectangular CuOperator are not supported")``.
 
 Building composite systems
 --------------------------

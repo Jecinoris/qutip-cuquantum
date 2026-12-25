@@ -35,22 +35,21 @@ class CuQobjEvo(QobjEvo):
         callback or a batch in a ``CuOperator``.
     """
     def __init__(self, qobjevo):
-        qobjevo = qobjevo.to(CuOperator)
-        as_list = qobjevo.to_list()
-        super().__init__(qobjevo)
-        self.action_ready = False
-        self.expect_ready = False
-        self.dual = qobjevo._dims.issuper
+        super().__init__(qobjevo.to(CuOperator))
+        self.dual = self._dims.issuper
         if self.dual:
             self.hilbert_space_dims = tuple(self.dims[0][0])
             self._modes = self.hilbert_space_dims * 2
         else:
             self.hilbert_space_dims = tuple(self.dims[0])
             self._modes = self.hilbert_space_dims
+        self._read()
 
+    def _read(self):
+        """Find the products of the elements that QuTiP holds."""
         self.functions = []
         constant, driven = [], []
-        for part in as_list:
+        for part in self.to_list():
             if isinstance(part, Qobj):
                 constant += self._fixed_terms(part, None)
             elif isinstance(part[0], Qobj):
@@ -64,6 +63,9 @@ class CuQobjEvo(QobjEvo):
             (coeff, simplify(terms, self._modes))
             for coeff, terms in [(None, constant), *driven]
         ]
+        self.__dict__.pop("operator", None)
+        self.action_ready = False
+        self.expect_ready = False
 
     def _fixed_terms(self, qobj, coeff):
         """The terms with known matrices; others are left to cuDensityMat."""
@@ -81,9 +83,12 @@ class CuQobjEvo(QobjEvo):
     @cached_property
     def operator(self):
         """The cuDensityMat ``Operator``, with all products in one term."""
-        term = OperatorTerm(dtype="complex128")
-        for coeff, products in self.parts:
-            callback = None if coeff is None else wrap_coeff(coeff)
+        term, parts = OperatorTerm(dtype="complex128"), self.parts
+        for index, (coeff, products) in enumerate(parts):
+            # Looked up at each call, because ``arguments`` may replace it.
+            callback = None if coeff is None else wrap_coeff(
+                lambda t, index=index: parts[index][0](t)
+            )
             for number, factors in place_identity(products, self._modes):
                 operators = [
                     (modes, elementary(offsets, array))
@@ -131,12 +136,21 @@ class CuQobjEvo(QobjEvo):
             with kept_kernels(ctx.device_id):
                 self.operator.prepare_expectation(ctx, state.base)
             self.expect_ready = True
-        # Workaround for a bug in cudensity 0.2.0.
-        settings.cuDensity["ctx"].release_workspace()
         return self.operator.compute_expectation(t, None, state.base).get()[0]
 
-    def arguments(self, args):
-        raise NotImplementedError
+    def arguments(self, _args=None, **kwargs):
+        """
+        Change the arguments of the coefficients. The operator is not built
+        again, unless some of it is given as functions.
+        """
+        args = {**kwargs, **(_args or {})}
+        super().arguments(args)
+        if self.functions:
+            self._read()
+            return
+        for index, (coeff, products) in enumerate(self.parts):
+            if coeff is not None:
+                self.parts[index] = coeff.replace_arguments(args), products
 
     def linear_map(self, op_mapping, *, _skip_check=False):
         raise NotImplementedError

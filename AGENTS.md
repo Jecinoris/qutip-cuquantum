@@ -94,7 +94,7 @@ with qutip_cuquantum.CuQuantumBackend(WorkStream()):
 
 - `CuQobjEvo(QobjEvo)`: Wraps a time-dependent Hamiltonian for GPU.
 - Converts list-based QobjEvo into cuQuantum `Operator` with `CPUCallback` coefficients, after simplifying its terms.
-- Key methods: `matmul_data(t, state)`, `expect_data(t, state)`.
+- Key methods: `matmul_data(t, state)`, `expect_data(t, state)`, `arguments(args)`. New arguments change the coefficients in `parts`, and the operator stays, unless some of it is given as functions.
 - Uses `prepare_action()` / `compute_action()` from cuQuantum.
 
 ### `products.py` — Simplified Terms
@@ -136,6 +136,7 @@ with qutip_cuquantum.CuQuantumBackend(WorkStream()):
 - Registers `matmul` dispatch: `CuOperator @ CuState → CuState`.
 - Uses cuQuantum's `Operator.prepare_action()` and `compute_action()`.
 - Handles dual (superoperator) mode.
+- `CuOperator @ Dense`: a square matrix becomes an operator, and a ket or several kets as columns give `Dense`.
 
 ### `utils.py` — Utilities
 
@@ -170,7 +171,7 @@ Tests are in `tests/` and use `pytest`. Key test files:
 | `test_state.py` | CuState creation, arithmetic, norms, traces, pure/mixed |
 | `test_recorded.py` | Recorded steps against QuTiP's loop, for each method and kind of operator |
 | `test_solver.py` | sesolve, mesolve, mcsolve with constant and time-dependent Hamiltonians |
-| `test_mixed.py` | CuOperator @ CuState matmul dispatch |
+| `test_mixed.py` | CuOperator @ CuState matmul dispatch, and CuOperator with kets in `Dense` |
 | `test_products.py` | Simplified terms: same action, no identities, storage, half and its mirror image |
 | `test_kernels.py` | Kernels kept on disk, across processes |
 | `test_family.py` | QuTiP family entry point version reporting |

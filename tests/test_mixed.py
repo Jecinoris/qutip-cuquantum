@@ -3,6 +3,7 @@ import qutip.tests.core.data.test_mathematics as test_tools
 import pytest
 import numpy as np
 import cupy as cp
+import qutip
 from utils import StateType, random_custate, random_CuOperator, cases_cuoperator
 
 cudense = pytest.importorskip("cuquantum.densitymat")
@@ -76,4 +77,50 @@ def test_mixed_dispatch_dual_op_dm():
     state = random_custate((2, 3, StateType.DM))
     actual = matmul_cuoperator_custate_custate(op, state).to_array().ravel('F')
     expected = np.matmul(op.to_array(), state.to_array().ravel('F'))
-    np.testing.assert_allclose(actual, expected, atol=1e-10, rtol=1e-7)    
+    np.testing.assert_allclose(actual, expected, atol=1e-10, rtol=1e-7)
+
+
+@pytest.mark.parametrize("columns", [1, 3])
+@pytest.mark.parametrize("storage", ["dense", "csr"])
+def test_operator_times_kets(columns, storage):
+    rng = np.random.default_rng(0)
+    a = qutip.tensor(qutip.destroy(3), qutip.qeye(4)).to("CuOperator")
+    op = a + 2j * a.dag()
+    kets = rng.random((12, columns)) + 1j * rng.random((12, columns))
+    dims = [[3, 4], [1] if columns == 1 else [columns]]
+    psi = qutip.Qobj(kets, dims=dims).to(storage)
+
+    after = op @ psi
+    assert type(after.data) is _data.Dense
+    assert after.dims == dims
+    np.testing.assert_allclose(after.full(), op.full() @ kets, atol=1e-12)
+    before = psi.dag() @ op
+    assert type(before.data) is _data.Dense
+    np.testing.assert_allclose(
+        before.full(), kets.conj().T @ op.full(), atol=1e-12
+    )
+    if columns == 1:
+        wanted = (kets.conj().T @ op.full() @ kets)[0, 0]
+        assert op.matrix_element(psi, psi) == pytest.approx(wanted)
+        assert qutip.expect(op, psi) == pytest.approx(wanted)
+
+
+def test_operator_times_square_matrix():
+    """It stays a product of operators, whatever the matrix is stored as."""
+    a = qutip.destroy(4).to("CuOperator")
+    for storage in ("dense", "csr", "dia"):
+        other = qutip.rand_herm(4).to(storage)
+        for left, right in ((a, other), (other, a)):
+            after = left @ right
+            assert type(after.data) is CuOperator
+            np.testing.assert_allclose(
+                after.full(), left.full() @ right.full(), atol=1e-12
+            )
+
+
+def test_operator_times_wrong_shape():
+    op = qutip.destroy(4).to("CuOperator").data
+    with pytest.raises(ValueError):
+        _data.matmul(op, _data.Dense(np.ones((3, 1))))
+    with pytest.raises(ValueError):
+        _data.matmul(_data.Dense(np.ones((1, 3))), op)

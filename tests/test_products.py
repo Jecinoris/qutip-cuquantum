@@ -245,6 +245,85 @@ def test_callbacks_are_left_alone():
     np.testing.assert_allclose(out.to_array(), expected, atol=1e-12)
 
 
+def test_new_arguments():
+    """They reach the coefficients, and the operator is not built again."""
+    a, b = on(0, qutip.destroy(3), (3, 4)), on(1, qutip.destroy(4), (3, 4))
+
+    def system(w, A):
+        return qutip.liouvillian(qutip.QobjEvo([
+            a.dag() * a,
+            [b, lambda t, w, A: A * np.exp(-1j * w * t)],
+            [b.dag(), lambda t, w, A: A * np.exp(1j * w * t)],
+            [a + a.dag(), np.cos(np.linspace(0, 1, 20))],
+        ], args={"w": w, "A": A}, tlist=np.linspace(0, 1, 20)), [0.2 * b])
+
+    state = random_state((3, 4), ket=False)
+    column = state.reshape((-1, 1), order="F")
+    state = CuState(qutip.core.data.Dense(state), (3, 4))
+    tested = CuQobjEvo(system(1., 1.))
+    before = tested.matmul_data(0.3, state).to_array()
+    operator = tested.operator
+    for change, now in [
+        (lambda: tested.arguments({"w": 2.}), (2., 1.)),
+        (lambda: tested.arguments(A=0.5j), (2., 0.5j)),
+        (lambda: tested.arguments({"A": 3.}, A=1., w=4.), (4., 3.)),
+    ]:
+        change()
+        found = tested.matmul_data(0.3, state).to_array()
+        assert abs(found - before).max() > 0.01
+        np.testing.assert_allclose(
+            found.reshape((-1, 1), order="F"),
+            system(*now)(0.3).full() @ column, atol=1e-12,
+        )
+    assert tested.operator is operator
+
+
+def test_new_arguments_for_functions():
+    a, b = on(0, qutip.destroy(3), (3, 4)), on(1, qutip.destroy(4), (3, 4))
+    system = qutip.QobjEvo(
+        [b.dag() * b, [a + a.dag(), lambda t, w: np.cos(w * t)]],
+        args={"w": 1.},
+    ) + qutip.QobjEvo(lambda t, w: np.sin(w * t) * (b + b.dag()), {"w": 1.})
+    state = random_state((3, 4), ket=True)
+    tested = CuQobjEvo(system)
+    for w in (1., 3.):
+        tested.arguments(w=w)
+        found = tested.matmul_data(
+            0.3, CuState(qutip.core.data.Dense(state), (3, 4))
+        )
+        np.testing.assert_allclose(
+            found.to_array(), system(0.3, w=w).full() @ state, atol=1e-12
+        )
+
+
+def test_expectation_values_and_actions_in_turn():
+    """They share cuDensityMat's workspace and do not disturb each other."""
+    dims = (3, 40)
+    a, b = on(0, qutip.destroy(3), dims), on(1, qutip.destroy(40), dims)
+    systems = [
+        qutip.QobjEvo(each) for each in (
+            a.dag() * a, [b.dag() * b, [b + b.dag(), lambda t: np.cos(t)]],
+            a * b.dag() + a.dag() * b,
+        )
+    ]
+    for ket in (True, False):
+        state = random_state(dims, ket)
+        on_gpu = CuState(qutip.core.data.Dense(state), dims)
+        ready = [CuQobjEvo(each) for each in systems]
+        for t in (0., 0.5, 1.):
+            for tested, system in zip(ready, systems):
+                after = system(t).full() @ state
+                np.testing.assert_allclose(
+                    tested.matmul_data(t, on_gpu).to_array(), after,
+                    rtol=1e-12, atol=1e-10,
+                )
+                np.testing.assert_allclose(
+                    tested.expect_data(t, on_gpu),
+                    np.vdot(state, after) if ket else np.trace(after),
+                    rtol=1e-12,
+                )
+
+
 def paired_systems():
     """Equations that keep a density matrix Hermitian, term by term."""
     dims = (3, 4)
@@ -308,7 +387,10 @@ def test_half_and_its_mirror_image(name):
     whole = system.matmul_data(0.3, state).to_array()
 
     half = CuQobjEvo(qutip.QobjEvo(dict(paired_systems())[name]))
-    half.parts = halve(system.parts, system._modes)
+    half.parts = [
+        (coeff, products) for (coeff, _), products
+        in zip(half.parts, halve(system.parts, system._modes))
+    ]
     count = [
         sum(len(products) for _, products in each.parts)
         for each in (system, half)

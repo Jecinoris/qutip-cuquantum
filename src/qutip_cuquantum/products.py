@@ -244,7 +244,8 @@ def halve(parts, dims):
     ``parts`` are pairs of a coefficient and its products. If every product
     has its mirror image among them, adding the mirror image of the result
     makes up for one product of each pair. A product that is its own mirror
-    image keeps half its number. Returns None if any product has no mirror.
+    image keeps half its number. Returns the products to keep for each
+    coefficient, or None if any product has no mirror image.
     """
     rest = [
         (i, _sorted(product))
@@ -278,10 +279,7 @@ def halve(parts, dims):
         )
         i, product = (j, other) if on_bra else (i, product)
         kept[i].append(product)
-    return [
-        (coeff, products) for (coeff, _), products in zip(parts, kept)
-        if coeff is None or products
-    ]
+    return kept
 
 
 def factor_arrays(modes, matrices, dims, dual, recorded=False):
