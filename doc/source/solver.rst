@@ -69,7 +69,7 @@ The backend has been tested and is known to work with the following solvers:
 
 Integration Methods
 -------------------
-The backend introduces its own set of ordinary differential equation (ODE) integration methods, which are wrappers around existing QuTiP methods, optimized for the ``CuOperator`` data type.
+The backend introduces its own set of ordinary differential equation (ODE) integration methods: QuTiP's methods of the same name, with the same steps, run on the GPU.
 You must use one of the following methods in your solver options:
 
 * ``"CuTsit5"``
@@ -77,6 +77,16 @@ You must use one of the following methods in your solver options:
 * ``"CuVern9"``
 
 Using any other integration method will result in undefined behaviour.
+
+In ``sesolve`` and ``mesolve``, a whole step is recorded on the GPU as a CUDA graph and then replayed, so that the CPU gives one order for each step instead of one for each operation.
+The result does not change.
+QuTiP's own loop is used instead, with one order for each operation:
+
+* in ``mcsolve``;
+* when an operator is given as a Python function that returns a ``Qobj``; a coefficient given as a function is fine;
+* when the state is distributed over several GPUs.
+
+The first solve on a machine takes longer, because CuPy compiles the kernels of a step and then keeps them on disk.
 
 Example
 -------
@@ -177,7 +187,7 @@ Time-dependent systems can be defined in two ways in QuTiP: as a list of ``[Oper
 
 * **Coefficient pairs**: This format is supported and works well with the backend.
 
-* **Function-based `f(t) -> Qobj`**: This format works but can be inefficient if not constructed carefully.
+* **Function-based `f(t) -> Qobj`**: This format works but is slower, because its steps cannot be recorded, and inefficient if not constructed carefully.
   For best performance, the function should return a time-dependent operator defined on the **smallest possible Hilbert space**.
   The full operator can then be constructed using ``qutip.tensor`` and ``qutip.QobjEvo``.
 

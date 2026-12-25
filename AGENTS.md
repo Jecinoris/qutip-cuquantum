@@ -15,6 +15,7 @@ qutip_cuquantum/
 ├── state.py             # CuState — quantum state on GPU (pure & mixed)
 ├── qobjevo.pyx          # CuQobjEvo — Cython, time-dependent Hamiltonian wrapper
 ├── ode.py               # GPU ODE integrators (Vern7, Vern9, Tsit5) + Result class
+├── recorded.py          # Runge-Kutta steps recorded as a CUDA graph and replayed
 ├── products.py          # Simplifies the terms of a system for the solvers
 ├── callable.py          # Wraps QuTiP callable coefficients for cuQuantum callbacks
 ├── mixed_dispatch.py    # Operator @ State dispatch (matmul registration)
@@ -103,10 +104,19 @@ with qutip_cuquantum.CuQuantumBackend(WorkStream()):
 
 ### `ode.py` — Integrators
 
-- `CuIntegratorVern7`, `CuIntegratorVern9`, `CuIntegratorTsit5`: Wrap QuTiP's Runge-Kutta integrators.
+- `RecordedVern7`, `RecordedVern9`, `RecordedTsit5`: Used by `sesolve` and `mesolve`, with the loop of `recorded.py`. They fall back to QuTiP's loop for operators given as functions and for distributed states.
+- `CuIntegratorVern7`, `CuIntegratorVern9`, `CuIntegratorTsit5`: Wrap QuTiP's Runge-Kutta integrators. Used by `mcsolve`.
 - Convert state to `CuState` on entry, wrap system as `CuQobjEvo`.
 - `Result(qt_Result)`: Custom result class that computes expectation values on GPU via `CuQobjEvo.expect`.
 - `CuMCIntegrator`: Monte Carlo integrator wrapper for `mcsolve`.
+
+### `recorded.py` — Recorded Steps
+
+- `RecordedRungeKutta`: has the interface of QuTiP's `Explicit_RungeKutta` that integrators use, and takes the same steps.
+- Each solver makes its own `WorkStream`: a recording needs a stream other than CUDA's default, and a workspace that nothing else replaces.
+- Rules for anything that is recorded: no wait for the GPU, no copy from CPU memory that is not kept, temporary arrays only from the solver's own memory pool, matrices stored in full or by the main diagonal and its neighbours.
+- The CPU writes the step size and the drives' values into `_numbers_on_cpu`; GPU callbacks add the drives into the operators. The time passed to cuDensityMat is the index of the stage.
+- cuDensityMat's documentation does not say that an action can be recorded. `test_recorded.py` compares replays with ordinary calls for each kind of operator; run it on every new version of cuDensityMat.
 
 ### `callable.py` — Coefficient Wrapping
 
@@ -150,6 +160,7 @@ Tests are in `tests/` and use `pytest`. Key test files:
 |------|--------|
 | `test_operator.py` | CuOperator creation, arithmetic, transforms, kron, OperatorTerm conversion |
 | `test_state.py` | CuState creation, arithmetic, norms, traces, pure/mixed |
+| `test_recorded.py` | Recorded steps against QuTiP's loop, for each method and kind of operator |
 | `test_solver.py` | sesolve, mesolve, mcsolve with constant and time-dependent Hamiltonians |
 | `test_mixed.py` | CuOperator @ CuState matmul dispatch |
 | `test_products.py` | Simplified terms: same action, no identities, storage |

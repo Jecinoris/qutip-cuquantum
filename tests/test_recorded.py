@@ -1,0 +1,327 @@
+import cupy as cp
+import numpy as np
+import pytest
+import qutip
+import qutip_cuquantum
+from cuquantum.densitymat import WorkStream
+from qutip.solver.integrator import IntegratorException
+from qutip_cuquantum import CuOperator, CuState, ode
+from qutip_cuquantum.recorded import RecordedRungeKutta
+
+DIMS = [2, 6]
+OPTIONS = {"atol": 1e-8, "rtol": 1e-6, "nsteps": 10000}
+METHODS = {
+    "CuVern7": (ode.CuIntegratorVern7, ode.RecordedVern7),
+    "CuVern9": (ode.CuIntegratorVern9, ode.RecordedVern9),
+    "CuTsit5": (ode.CuIntegratorTsit5, ode.RecordedTsit5),
+}
+method = pytest.mark.parametrize("method", METHODS)
+
+
+@pytest.fixture(autouse=True)
+def backend():
+    with qutip_cuquantum.CuQuantumBackend(WorkStream()):
+        yield
+
+
+def operators():
+    return (
+        qutip.tensor(qutip.destroy(2), qutip.qeye(6)),
+        qutip.tensor(qutip.qeye(2), qutip.destroy(6)),
+    )
+
+
+def combined_dissipator():
+    total = sum(
+        qutip.lindblad_dissipator(rate * qutip.Qobj(oper, dtype="csr"))
+        for rate, oper in [(0.3, np.eye(2)[::-1]), (0.2, np.diag([1, -1]))]
+    )
+    return qutip.Qobj(
+        CuOperator(
+            total.to("csr").data, mode=(0, 2), hilbert_dims=(2, 6, 2, 6)
+        ),
+        dims=[[DIMS] * 2] * 2,
+    )
+
+
+def system(name):
+    """The right-hand side of an equation of motion, by what is in it."""
+    a, b = operators()
+    H = 2 * a.dag() * a + 3 * b.dag() * b + 0.4 * (a * b.dag() + a.dag() * b)
+    x = b + b.dag()
+    drive = [x, lambda t: 0.8 * np.cos(3 * t)]
+
+    def L(H, c_ops=()):
+        return qutip.liouvillian(qutip.QobjEvo(H), c_ops)
+
+    return qutip.QobjEvo({
+        "ket": lambda: -1j * H,
+        "ket, drive": lambda: -1j * qutip.QobjEvo([H, drive]),
+        "loss": lambda: L(H, [0.3 * b]),
+        "loss, drive": lambda: L([H, drive], [0.3 * b, 0.1 * a]),
+        "two drives": lambda: L([
+            H, drive, [1j * (b.dag() - b), lambda t: 0.5 * np.sin(t)]
+        ], [0.3 * b]),
+        "complex drive": lambda: L([
+            H, [b, lambda t: 0.5 * np.exp(3j * t)],
+            [b.dag(), lambda t: 0.5 * np.exp(-3j * t)],
+        ], [0.3 * b]),
+        "drive on a coupling": lambda: L(
+            [H, [(a + a.dag()) * x, lambda t: 0.5 * np.sin(t)]], [0.3 * b]
+        ),
+        "drive alone": lambda: L([drive]),
+        "loss with a drive": lambda: L(
+            H, [0.1 * a, qutip.QobjEvo([b, lambda t: 0.5 * np.sin(t)])]
+        ),
+        # Diagonals away from the main one cannot be replayed as such.
+        "two photons": lambda: L(
+            [H + 0.2 * (b * b + b.dag() * b.dag()), drive], [0.2 * b * b]
+        ),
+        "two-photon drive": lambda: L(
+            [H, [b * b + b.dag() * b.dag(), lambda t: 0.2 * np.sin(t)]]
+        ),
+        "dephasing": lambda: L([H, drive], [0.4 * (2 * a.dag() * a - 1)]),
+        "combined dissipator": lambda: L([H, drive]) + combined_dissipator(),
+    }[name]())
+
+
+def initial(rhs):
+    state = qutip.tensor(
+        (qutip.basis(2, 0) + qutip.basis(2, 1)).unit(), qutip.basis(6, 1)
+    )
+    state = state.proj() if rhs.issuper else state
+    return CuState(state.to("dense").data, tuple(DIMS))
+
+
+def integrators(rhs, method, **options):
+    """QuTiP's loop and the recorded one, both at the start."""
+    both = [kind(rhs, OPTIONS | options) for kind in METHODS[method]]
+    for integrator in both:
+        integrator.set_state(0., initial(rhs))
+    assert isinstance(both[1]._ode_solver, RecordedRungeKutta)
+    return both
+
+
+def check_same(both, times, atol=1e-10):
+    for t in times:
+        (t1, expected), (t2, found) = (each.integrate(t) for each in both)
+        assert t1 == t2 == t
+        np.testing.assert_allclose(
+            found.to_array(), expected.to_array(), atol=atol
+        )
+
+
+def replayed(integrator):
+    return [
+        graph is not None
+        for graph in integrator._ode_solver._graphs.values()
+    ]
+
+
+NAMES = [
+    "ket", "ket, drive", "loss", "loss, drive", "two drives", "complex drive",
+    "drive on a coupling", "drive alone", "loss with a drive", "two photons",
+    "two-photon drive", "dephasing", "combined dissipator",
+]
+
+
+@method
+@pytest.mark.parametrize("name", NAMES)
+def test_same_as_qutip(method, name):
+    # QuTiP's loop makes ordinary calls, so this also compares each kind of
+    # operator between a replay and an ordinary call.
+    both = integrators(system(name), method, max_step=0.2)
+    check_same(both, np.linspace(0, 1.4, 11)[1:])
+    # From both ends of a step, and the stages between them.
+    recordings = replayed(both[1])
+    assert recordings == [True] * (2 if method == "CuTsit5" else 4)
+
+
+@method
+def test_without_interpolation(method):
+    both = integrators(system("loss, drive"), method, interpolate=False)
+    check_same(both, np.linspace(0, 2, 9)[1:])
+    assert replayed(both[1]) == [True] * 2
+
+
+@method
+def test_same_steps(method):
+    both = integrators(system("loss, drive"), method)
+    for _ in range(10):
+        for each in both:
+            each.mcstep(10.)
+        old, new = (each._ode_solver for each in both)
+        assert new._t_front == pytest.approx(old.t_front, rel=1e-9)
+        assert new.t == pytest.approx(old.t, rel=1e-9)
+
+
+@method
+def test_rejected_steps(method):
+    # A step that is much too long is tried again from the same state.
+    both = integrators(system("loss, drive"), method, first_step=5.)
+    front = both[1]._ode_solver._front
+    tried = []
+    solver = both[1]._ode_solver
+    step = solver._step
+    solver._step = lambda t: tried.append(step(t)) or tried[-1]
+    check_same(both, [0.01, 0.5, 2])
+    assert tried[0] > 1 and front == 0
+
+
+def test_a_short_solve_is_not_recorded():
+    _, new = integrators(system("loss, drive"), "CuVern7", first_step=0.01)
+    new.mcstep(10.)
+    new.mcstep(10.)
+    assert not any(replayed(new))
+
+
+@method
+def test_start_again(method):
+    """Another state of the same kind reuses the memory and recordings."""
+    rhs = system("loss, drive")
+    old, new = integrators(rhs, method)
+    new.integrate(5)
+    graphs = {
+        work: graph for work, graph in new._ode_solver._graphs.items() if graph
+    }
+    other = CuState(
+        qutip.tensor(qutip.basis(2, 1), qutip.basis(6, 3)).proj()
+        .to("dense").data, tuple(DIMS),
+    )
+    for each in (old, new):
+        each.set_state(1., other)
+    check_same((old, new), [1.5, 2, 5])
+    assert graphs and graphs.items() <= new._ode_solver._graphs.items()
+
+
+def test_two_solvers_take_turns():
+    # Each has a workspace of its own, which the other must not replace.
+    small = integrators(system("ket, drive"), "CuVern7")
+    large = integrators(system("two drives"), "CuVern9")
+    for t in np.linspace(0, 3, 9)[1:]:
+        check_same(small, [t])
+        check_same(large, [t])
+
+
+def test_returned_state_is_a_copy():
+    _, new = integrators(system("loss"), "CuVern7")
+    _, first = new.integrate(1.)
+    before = first.to_array()
+    new.integrate(2.)
+    np.testing.assert_array_equal(first.to_array(), before)
+    _, inside = new.integrate(3., copy=False)
+    before = inside.to_array()
+    new.integrate(4.)
+    assert not np.array_equal(inside.to_array(), before)
+
+
+@pytest.mark.parametrize(["options", "message"], [
+    ({"nsteps": 3}, "Too much work"),
+    ({"min_step": 1., "first_step": 1.}, "too small"),
+])
+def test_errors(options, message):
+    for each in integrators(system("loss, drive"), "CuVern7", **options):
+        with pytest.raises(IntegratorException, match=message):
+            each.integrate(50.)
+
+
+def test_no_way_back():
+    for each in integrators(system("loss"), "CuVern7"):
+        each.integrate(5.)
+        with pytest.raises(IntegratorException, match="outside"):
+            each.integrate(0.01)
+
+
+@method
+def test_max_step(method):
+    both = integrators(system("ket"), method, max_step=0.01)
+    check_same(both, [0.1, 0.2])
+    solver = both[1]._ode_solver
+    assert solver._t_front - solver._t_prev <= 0.01 + 1e-12
+
+
+@method
+@pytest.mark.parametrize("ket", [True, False])
+def test_solvers(method, ket):
+    """The solvers use it, and give the results of QuTiP on the CPU."""
+    a, b = (qutip.Qobj(op.to("dense")) for op in operators())
+    H = [b.dag() * b + 0.3 * (a * b.dag() + a.dag() * b), [
+        b + b.dag(), lambda t: 0.5 * np.cos(t)
+    ]]
+    state, times = qutip.basis(DIMS, [1, 0]).to("dense"), np.linspace(0, 5, 9)
+    c_ops, e_ops = [] if ket else [0.2 * b], [a.dag() * a, b]
+    options = {
+        "atol": 1e-10, "rtol": 1e-8, "nsteps": 10000, "progress_bar": "",
+        "store_states": True,
+    }
+    qutip_cuquantum.set_as_default(reverse=True)
+    expected = qutip.mesolve(
+        H, state, times, c_ops=c_ops, e_ops=e_ops,
+        options=options | {"method": "vern9"},
+    )
+    with qutip_cuquantum.CuQuantumBackend(WorkStream()):
+        kind = qutip.SESolver if ket else qutip.MESolver
+        solver = kind(
+            qutip.QobjEvo(H), *([] if ket else [c_ops]),
+            options=options | {"method": method},
+        )
+        assert isinstance(solver._integrator, METHODS[method][1])
+        result = solver.run(state, times, e_ops=e_ops)
+    np.testing.assert_allclose(result.expect, expected.expect, atol=1e-7)
+    for found, wanted in zip(result.states, expected.states):
+        np.testing.assert_allclose(
+            found.data.to_array(), wanted.full(), atol=1e-7
+        )
+
+
+def test_operator_as_state():
+    # sesolve can evolve an operator, such as a propagator.
+    a, b = operators()
+    H = b.dag() * b + a + a.dag()
+    identity = qutip.tensor(qutip.qeye(2), qutip.qeye(6)).to("dense")
+    result = qutip.sesolve(H, qutip.Qobj(identity), [0, 1, 2])
+    np.testing.assert_allclose(
+        result.states[-1].data.to_array(),
+        (-2j * qutip.Qobj(H.full())).expm().full(), atol=1e-5,
+    )
+
+
+def test_functions_use_qutips_loop():
+    a, b = operators()
+    H = b.dag() * b + qutip.tensor(
+        qutip.QobjEvo(lambda t: qutip.sigmax() * np.sin(t)), qutip.qeye(6)
+    )
+    solver = qutip.SESolver(H, options=OPTIONS)
+    assert not isinstance(solver._integrator._ode_solver, RecordedRungeKutta)
+
+
+def test_mcsolve_uses_qutips_loop():
+    a, b = operators()
+    solver = qutip.MCSolver(b.dag() * b, [0.3 * b], options=OPTIONS)
+    integrator = solver._integrator._integrator
+    assert not isinstance(integrator._ode_solver, RecordedRungeKutta)
+
+
+def test_memory_is_released():
+    """Solves after each other do not pile up memory on the GPU."""
+    import gc
+
+    def used():
+        gc.collect()
+        cp.get_default_memory_pool().free_all_blocks()
+        free, total = cp.cuda.runtime.memGetInfo()
+        return total - free
+
+    a = qutip.tensor(qutip.qeye(2), qutip.destroy(200))
+    rho = qutip.basis([2, 200], [0, 0]).proj()
+
+    def solve():
+        qutip.mesolve(a.dag() * a, rho, [0, 1, 2], c_ops=[0.1 * a],
+                      options=OPTIONS)
+
+    solve()
+    before = used()
+    for _ in range(5):
+        solve()
+    # One state is 2.6 MB, and a solver holds about 20 of them.
+    assert used() - before < 20e6

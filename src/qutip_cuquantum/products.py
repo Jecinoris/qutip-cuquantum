@@ -174,7 +174,7 @@ def place_identity(products, dims):
     return [*products, Product(scale, [((0,), identity)])]
 
 
-def factor_arrays(modes, matrices, dims, dual):
+def factor_arrays(modes, matrices, dims, dual, recorded=False):
     """
     How cuDensityMat stores matrices that act on the same modes.
 
@@ -183,6 +183,9 @@ def factor_arrays(modes, matrices, dims, dual):
 
     A few diagonals are stored as such, except for very small matrices. The
     limits were measured; they change the speed and not the result.
+    A recorded action can use the main diagonal and its neighbours only. For
+    any other, cuDensityMat copies a list from CPU memory in every action and
+    does not keep it, so a replay would read freed memory.
     """
     bra = [dual and mode < len(dims) // 2 for mode in modes]
     if len(modes) == 1:
@@ -195,7 +198,8 @@ def factor_arrays(modes, matrices, dims, dual):
         offsets = np.unique(np.concatenate(
             [entry.col - entry.row for entry in entries]
         )).tolist()
-        if size >= 4 and len(offsets) <= 3:
+        near = all(abs(offset) <= 1 for offset in offsets)
+        if size >= 4 and len(offsets) <= 3 and (near or not recorded):
             arrays = []
             for matrix in matrices:
                 array = np.zeros((size, len(offsets)), dtype=complex)
