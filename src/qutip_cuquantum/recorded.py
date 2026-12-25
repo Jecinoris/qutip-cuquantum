@@ -20,6 +20,7 @@ from cuquantum.densitymat import (
 )
 from qutip.settings import settings
 
+from .kernels import kept_kernels
 from .products import (
     append_product, elementary, factor_arrays, halve, place_identity
 )
@@ -310,7 +311,8 @@ class RecordedRungeKutta:
         self._operator = recordable_operator(
             parts, system._modes, system.dual, self._numbers
         )
-        self._operator.prepare_action(self._ctx, *self._ends)
+        with kept_kernels(self._ctx.device_id):
+            self._operator.prepare_action(self._ctx, *self._ends)
 
     @cached_property
     def _half(self):

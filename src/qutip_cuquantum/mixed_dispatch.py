@@ -1,6 +1,7 @@
 import qutip.core.data as _data
 from qutip import settings
 from .state import zeros_like_cuState, CuState
+from .kernels import kept_kernels
 from .operator import CuOperator
 from .utils import _compare_hilbert
 
@@ -26,7 +27,9 @@ def matmul_cuoperator_custate_custate(left, right, scale=1., out=None):
         left = left * scale
     oper = Operator(merged_hilbert, [left.to_OperatorTerm(dual=dual, hilbert_dims=merged_hilbert)])
 
-    oper.prepare_action(settings.cuDensity["ctx"], right.base)
+    ctx = settings.cuDensity["ctx"]
+    with kept_kernels(ctx.device_id):
+        oper.prepare_action(ctx, right.base)
     if out is None:
         out = zeros_like_cuState(right)
 

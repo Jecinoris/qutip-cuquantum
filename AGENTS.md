@@ -18,6 +18,7 @@ qutip_cuquantum/
 ├── recorded.py          # Runge-Kutta steps recorded as a CUDA graph and replayed
 ├── products.py          # Simplifies the terms of a system for the solvers
 ├── callable.py          # Wraps QuTiP callable coefficients for cuQuantum callbacks
+├── kernels.py           # cuTENSOR's compiled kernels, kept on disk
 ├── mixed_dispatch.py    # Operator @ State dispatch (matmul registration)
 ├── utils.py             # Hilbert space utilities, Transform enum
 ├── family.py            # QuTiP family entry point (version reporting)
@@ -125,6 +126,11 @@ with qutip_cuquantum.CuQuantumBackend(WorkStream()):
 - `wrap_coeff(coeff)`: Wraps scalar coefficient functions for cuQuantum callbacks.
 - `wrap_funcelement(element, ...)`: Wraps function-based operator elements that return a `Qobj`.
 
+### `kernels.py` — Compiled Kernels on Disk
+
+- `kept_kernels(device_id)`: goes around every `prepare_action` and `prepare_expectation`. It loads the file once per process, and saves it after a preparation that was slow enough to have compiled something.
+- Uses cuTENSOR through `ctypes`, because cuQuantum Python does not offer these functions. A failure of any kind only means that kernels are compiled again.
+
 ### `mixed_dispatch.py` — Operator-State Dispatch
 
 - Registers `matmul` dispatch: `CuOperator @ CuState → CuState`.
@@ -166,6 +172,7 @@ Tests are in `tests/` and use `pytest`. Key test files:
 | `test_solver.py` | sesolve, mesolve, mcsolve with constant and time-dependent Hamiltonians |
 | `test_mixed.py` | CuOperator @ CuState matmul dispatch |
 | `test_products.py` | Simplified terms: same action, no identities, storage, half and its mirror image |
+| `test_kernels.py` | Kernels kept on disk, across processes |
 | `test_family.py` | QuTiP family entry point version reporting |
 | `test_mpi.py` | Multi-GPU distributed state assembly |
 

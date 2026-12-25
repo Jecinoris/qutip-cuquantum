@@ -7,6 +7,7 @@ from qutip.settings import settings
 from qutip import Qobj
 
 from .state import zeros_like_cuState, CuState
+from .kernels import kept_kernels
 from .operator import CuOperator
 from .callable import wrap_coeff, wrap_funcelement
 from .products import (
@@ -108,10 +109,9 @@ class CuQobjEvo(QobjEvo):
         if not isinstance(state, CuState):
             state = CuState(state, hilbert_dims=self.hilbert_space_dims)
         if not self.action_ready:
-            self.operator.prepare_action(
-                settings.cuDensity["ctx"],
-                state.base
-            )
+            ctx = settings.cuDensity["ctx"]
+            with kept_kernels(ctx.device_id):
+                self.operator.prepare_action(ctx, state.base)
             self.action_ready = True
         if out is None:
             out = zeros_like_cuState(state)
@@ -127,10 +127,9 @@ class CuQobjEvo(QobjEvo):
         if not isinstance(state, CuState):
             state = CuState(state, hilbert_dims=self.hilbert_space_dims)
         if not self.expect_ready:
-            self.operator.prepare_expectation(
-                settings.cuDensity["ctx"],
-                state.base
-            )
+            ctx = settings.cuDensity["ctx"]
+            with kept_kernels(ctx.device_id):
+                self.operator.prepare_expectation(ctx, state.base)
             self.expect_ready = True
         # Workaround for a bug in cudensity 0.2.0.
         settings.cuDensity["ctx"].release_workspace()

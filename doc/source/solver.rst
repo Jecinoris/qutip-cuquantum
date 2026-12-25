@@ -86,7 +86,9 @@ QuTiP's own loop is used instead, with one order for each operation:
 * when an operator is given as a Python function that returns a ``Qobj``; a coefficient given as a function is fine;
 * when the state is distributed over several GPUs.
 
-The first solve on a machine takes longer, because CuPy compiles the kernels of a step and then keeps them on disk.
+The first solve of a model on a machine takes longer, because GPU kernels are compiled.
+They are kept on disk for later processes: CuPy keeps its own, and those of cuTENSOR, which cuDensityMat uses, go to ``cutensor_kernels`` in ``qutip.settings.tmproot``, usually ``~/.qutip``.
+The folder can be deleted at any time.
 
 Example
 -------
