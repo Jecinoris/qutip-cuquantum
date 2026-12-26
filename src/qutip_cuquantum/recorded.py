@@ -84,19 +84,10 @@ def _end_kernel(count, mirrored):
 
 @cache
 def _between_kernel(count, mirrored):
-    """The state at a time inside the last step."""
+    """The state plus derivatives, each times a weight."""
     return _kernel(
         "between", ["T y", "raw float64 b"], "T state",
         "state = y + SUM(b)", count, mirrored,
-    )
-
-
-@cache
-def _square_kernel(mirrored):
-    """The square of each element of a derivative."""
-    return _kernel(
-        "square", ["T y", "raw float64 w"], "float64 square",
-        "square = norm(SUM(w))", 1, mirrored,
     )
 
 
@@ -118,40 +109,6 @@ def _driven_kernel(count):
     )
 
 
-_total = cp.ReductionKernel(
-    "float64 x", "float64 total", "x", "a + b", "total = a", "0",
-    name="qutip_cuquantum_total",
-)
-
-
-def _driven(modes, constant, drives, dims, dual, numbers, width):
-    """
-    An operator for a constant matrix plus drives, computed on the GPU.
-
-    A drive is a pair of its index and its matrix. The time that cuDensityMat
-    passes on is the stage, which tells where the drives' values are.
-    """
-    matrices = [matrix for _, matrix in drives]
-    if constant is None:
-        constant = 0 * matrices[0]
-    offsets, arrays = factor_arrays(
-        modes, [constant, *matrices], dims, dual, recorded=True
-    )
-    constant, *matrices = [cp.asarray(array, order="F") for array in arrays]
-
-    def fill(stage, _, out):
-        places = [1 + int(stage) * width + index for index, _ in drives]
-        _driven_kernel(len(drives))(
-            constant, numbers,
-            *(x for pair in zip(matrices, places) for x in pair),
-            out.reshape(constant.shape, order="F"),
-        )
-
-    return elementary(
-        offsets, constant, callback=GPUCallback(fill, is_inplace=True)
-    )
-
-
 def recordable_operator(constant, driven, dims, dual, numbers):
     """
     A cuDensityMat operator with the drives on the GPU. ``constant`` are the
@@ -163,44 +120,51 @@ def recordable_operator(constant, driven, dims, dual, numbers):
     width = len(driven)
     term, together = OperatorTerm(dtype="complex128"), {}
 
-    def append(operators, coeff=1.):
-        append_product(term, operators, dims, dual, coeff)
-
-    def fixed(modes, matrix):
-        offsets, (array,) = factor_arrays(
-            modes, [matrix], dims, dual, recorded=True
+    def stored(modes, matrices):
+        """
+        One operator for matrices on the same modes, in pairs with the index
+        of their drive. A drive is added on the GPU. The time that cuDensityMat
+        passes on is the stage, which tells where the drives' values are.
+        """
+        drives = [drive for drive, _ in matrices if drive is not None]
+        offsets, arrays = factor_arrays(
+            modes, [matrix for _, matrix in matrices], dims, dual,
+            recorded=True,
         )
-        return modes, elementary(offsets, array)
+        if not drives:
+            return modes, elementary(offsets, *arrays)
+        arrays = [cp.asarray(array, order="F") for array in arrays]
+        constant = (
+            arrays.pop(0) if len(arrays) > len(drives)
+            else cp.zeros_like(arrays[0])
+        )
 
-    # The drives count from 0, and the constant part is before them.
-    for index, products in enumerate([constant, *driven], -1):
+        def fill(stage, _, out):
+            places = [1 + int(stage) * width + drive for drive in drives]
+            _driven_kernel(len(drives))(
+                constant, numbers,
+                *(x for pair in zip(arrays, places) for x in pair),
+                out.reshape(constant.shape, order="F"),
+            )
+
+        return modes, elementary(
+            offsets, constant, callback=GPUCallback(fill, is_inplace=True)
+        )
+
+    for drive, products in [(None, constant), *enumerate(driven)]:
         for number, factors in place_identity(products, dims):
             if len(factors) == 1:
                 (modes, matrix), = factors
-                together.setdefault(modes, []).append((index, number * matrix))
-            elif index < 0:
-                append([fixed(*factor) for factor in factors], number)
-            else:
-                at = min(
-                    range(len(factors)),
-                    key=lambda i: factors[i][1].shape[0],
-                )
-                operators = [fixed(*factor) for factor in factors]
-                modes, matrix = factors[at]
-                operators[at] = modes, _driven(
-                    modes, None, [(index, number * matrix)],
-                    dims, dual, numbers, width,
-                )
-                append(operators)
-
+                together.setdefault(modes, []).append((drive, number * matrix))
+                continue
+            at = min(range(len(factors)), key=lambda i: factors[i][1].shape[0])
+            append_product(term, [
+                stored(modes, [
+                    (drive, number * matrix) if i == at else (None, matrix)
+                ]) for i, (modes, matrix) in enumerate(factors)
+            ], dims, dual)
     for modes, matrices in together.items():
-        constant = matrices.pop(0)[1] if matrices[0][0] < 0 else None
-        if matrices:
-            append([(modes, _driven(
-                modes, constant, matrices, dims, dual, numbers, width
-            ))])
-        else:
-            append([fixed(modes, constant)])
+        append_product(term, [stored(modes, matrices)], dims, dual)
 
     operator = Operator(dims[:len(dims) // 2] if dual else dims)
     operator.append(term)
@@ -239,8 +203,8 @@ class RecordedRungeKutta:
     ):
         self.system = system
         self.rtol, self.atol, self.nsteps = rtol, atol, nsteps
-        self.first_step, self.max_step = first_step, max_step
-        self.min_step = min_step or 1e-15
+        self.first_step = first_step
+        self.min_step, self.max_step = min_step or 1e-15, max_step or math.inf
         self.order = tableau["order"]
         self.a, self.b, self.c, self.e = (tableau[name] for name in "abce")
         self.bi = tableau["bi"] if interpolate else None
@@ -289,7 +253,11 @@ class RecordedRungeKutta:
         # Without parameters, every action would upload an empty array.
         self._no_parameters = cp.zeros((1, 1), order="F")
 
-        self._rows = [self._weights(row[:i]) for i, row in enumerate(self.a)]
+        # Which derivatives each stage uses, and their weights.
+        self._rows = []
+        for row in self.a:
+            used = np.flatnonzero(row)
+            self._rows.append((used, cp.asarray(row[used])))
         used = np.flatnonzero(np.abs(self.b) + np.abs(self.e))
         self._last_row = (
             used, cp.asarray(self.b[used]), cp.asarray(self.e[used])
@@ -334,16 +302,7 @@ class RecordedRungeKutta:
         tolerance = settings.core["atol"]
         return self._errors.max() <= tolerance and self._half is not None
 
-    @staticmethod
-    def _weights(row):
-        """Which derivatives a row of the tableau uses, and their weights."""
-        used = np.flatnonzero(row)
-        return used, cp.asarray(row[used])
-
     # Work on the GPU
-
-    def _on_gpu(self):
-        return cp.cuda.Device(self._ctx.device_id), self._ctx.stream
 
     def _stages_from(self, start):
         """The derivatives of a step that starts at this end."""
@@ -412,7 +371,7 @@ class RecordedRungeKutta:
             *(k[i].storage for i in used), self._size,
             self._ends[1 - start].storage, self._errors,
         )
-        _total(self._errors, out=self._error)
+        self._errors.sum(out=self._error)
         cp.cuda.runtime.memcpyAsync(
             self._error_on_cpu.ctypes.data, self._error.data.ptr, 8,
             cp.cuda.runtime.memcpyDeviceToHost, self._ctx.stream.ptr,
@@ -437,8 +396,7 @@ class RecordedRungeKutta:
         self._front = 0
         self._dense_ready = False
         cp.cuda.get_current_stream().synchronize()
-        device, stream = self._on_gpu()
-        with device, stream:
+        with cp.cuda.Device(self._ctx.device_id), self._ctx.stream:
             self._ends[0].storage[:] = state.storage
             self._new_output(state)
             self._out.storage[:] = state.storage
@@ -447,8 +405,8 @@ class RecordedRungeKutta:
                 self._build(mirrored)
             self._dt_safe = self.first_step or self._first_step(t)
             if self.first_same_as_last and self.first_step:
-                self._first_derivative(t)
-            stream.synchronize()
+                self._derivative(t, self._ends[0], self._k[0])
+            self._ctx.stream.synchronize()
 
     def _set_numbers(self, t, dt, stages):
         numbers, width = self._numbers_on_cpu, len(self._drives)
@@ -459,50 +417,49 @@ class RecordedRungeKutta:
             at = 1 + stage * width
             numbers[at:at + width] = [drive(time) for drive in drives]
 
-    def _first_derivative(self, t):
+    def _derivative(self, t, state, out):
+        """The derivative of a state, outside of a step."""
         self._set_numbers(t, 0, [0])
         self._write_numbers()
-        self._k[0].storage.fill(0)
-        self._act(0, self._ends[0], self._k[0])
+        out.storage.fill(0)
+        self._act(0, state, out)
+
+    def _limited(self, dt):
+        return max(self.min_step, min(self.max_step, dt))
 
     def _first_step(self, t):
         """QuTiP's estimate, from the derivative now and a little later."""
         y, first, later = self._ends[0], self._k[0], self._k[1]
-        order = self.order
+        near, order = self._stage_state, self.order
         norm = float(cp.linalg.norm(y.storage))
         tolerance = self.atol + norm * self.rtol
         if norm <= self.atol:
             norm = 1
 
-        def estimate(derivative, default):
-            _square_kernel(self._mirrored)(
-                y.storage, cp.ones(1), derivative.storage, self._size,
-                self._errors,
+        def move(start, derivative, dt):
+            """A step along the derivative, to ``near``."""
+            _between_kernel(1, self._mirrored)(
+                start, cp.full(1, dt), derivative.storage, self._size,
+                near.storage,
             )
-            size = math.sqrt(_total(self._errors))
+
+        def estimate(derivative, default):
+            move(0., derivative, 1.)
+            size = float(cp.linalg.norm(near.storage))
             if size < self.atol * 1e-6:
                 return default
             return (
                 tolerance * math.factorial(order) * norm**order
             )**(1 / (order + 1)) / size
 
-        self._first_derivative(t)
+        self._derivative(t, y, first)
         dt = estimate(first, 0.5 * norm * (
             tolerance * math.factorial(order)
         )**(1 / (order + 1)))
         # An arbitrary small fraction of the step.
-        _between_kernel(1, self._mirrored)(
-            y.storage, cp.full(1, dt / 100), first.storage, self._size,
-            self._stage_state.storage,
-        )
-        self._set_numbers(t + dt / 100, 0, [1])
-        self._write_numbers()
-        later.storage.fill(0)
-        self._act(1, self._stage_state, later)
-        dt = min(dt, estimate(later, dt))
-        if self.max_step:
-            dt = min(self.max_step, dt)
-        return max(self.min_step, dt)
+        move(y.storage, first, dt / 100)
+        self._derivative(t + dt / 100, near, later)
+        return self._limited(min(dt, estimate(later, dt)))
 
     def _step(self, t):
         """
@@ -525,10 +482,7 @@ class RecordedRungeKutta:
             error = math.sqrt(self._error_on_cpu[0] / self._errors.size)
 
             factor = 0.9 * error**(-1 / (self.order + 1)) if error else 10
-            self._dt_safe = dt * max(0.2, min(10, factor))
-            if self.max_step:
-                self._dt_safe = min(self.max_step, self._dt_safe)
-            self._dt_safe = max(self.min_step, self._dt_safe)
+            self._dt_safe = self._limited(dt * max(0.2, min(10, factor)))
             if dt == self.min_step and error > 1:
                 self._error_message = (
                     "Step size becomes too small. Try increasing tolerance."
@@ -550,12 +504,11 @@ class RecordedRungeKutta:
     def _state_between(self, t):
         """The state at a time inside the last step."""
         start = 1 - self._front
-        if not self._dense_ready:
-            if self.stages > self.steps:
-                self._set_numbers(
-                    self._t_prev, self._dt, range(self.steps, self.stages)
-                )
-                self._run(RecordedRungeKutta._do_extra_stages, start)
+        if self.stages > self.steps and not self._dense_ready:
+            self._set_numbers(
+                self._t_prev, self._dt, range(self.steps, self.stages)
+            )
+            self._run(RecordedRungeKutta._do_extra_stages, start)
             self._dense_ready = True
         tau = (t - self._t_prev) / self._dt
         powers = tau ** np.arange(1, self.bi.shape[1] + 1)
@@ -576,8 +529,7 @@ class RecordedRungeKutta:
         if step and self._t < self._t_front < t:
             t = self._t_front
         self._steps_left = self.nsteps
-        device, stream = self._on_gpu()
-        with device, stream:
+        with cp.cuda.Device(self._ctx.device_id), self._ctx.stream:
             while self._t_front < t and self.successful():
                 self._steps_left -= self._step(t)
                 if step:
@@ -589,7 +541,7 @@ class RecordedRungeKutta:
                 self._state_between(t)
             else:
                 self._out.storage[:] = self._ends[self._front].storage
-            stream.synchronize()
+            self._ctx.stream.synchronize()
         self._t = min(t, self._t_front)
 
     @property

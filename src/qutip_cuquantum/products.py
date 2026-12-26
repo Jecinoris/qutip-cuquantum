@@ -46,16 +46,15 @@ def _matrix(oper, transform):
     if isinstance(oper, (_data.CSR, _data.Dia)):
         matrix = sparse.csr_array(oper.as_scipy())
     elif isinstance(oper, MultidiagonalOperator):
-        size = oper.shape[0]
-        diagonals = np.zeros((len(oper.offsets), size), dtype=complex)
-        for i, offset in enumerate(oper.offsets):
-            diagonal = cp.asnumpy(oper.data[:size - abs(offset), i, 0])
-            diagonals[i, max(offset, 0):][:len(diagonal)] = diagonal
-        matrix = sparse.dia_array(
-            (diagonals, oper.offsets), shape=(size, size)
-        ).tocsr()
+        size, data = oper.shape[0], cp.asnumpy(oper.data)
+        matrix = sparse.diags_array([
+            data[:size - abs(offset), i, 0]
+            for i, offset in enumerate(oper.offsets)
+        ], offsets=oper.offsets, shape=(size, size), format="csr",
+            dtype=complex)
     else:
-        return cp.asnumpy(_oper_to_array(oper, transform))
+        matrix = cp.asnumpy(_oper_to_array(oper, transform))
+        return matrix.astype(complex, copy=False)
 
     if transform in (Transform.TRANSPOSE, Transform.ADJOINT):
         matrix = matrix.T.tocsr()
@@ -399,7 +398,7 @@ def elementary(offsets, array, **kwargs):
     return MultidiagonalOperator(array, offsets, **kwargs)
 
 
-def append_product(term, operators, dims, dual, coeff):
+def append_product(term, operators, dims, dual, coeff=1.):
     """Append a product of ``(modes, elementary operator)`` to a term."""
     N = len(dims) // 2 if dual else len(dims)
     term.append_elementary_product(

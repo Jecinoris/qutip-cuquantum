@@ -107,8 +107,7 @@ with qutip_cuquantum.CuQuantumBackend(WorkStream()):
 
 ### `ode.py` — Integrators
 
-- `RecordedVern7`, `RecordedVern9`, `RecordedTsit5`: Used by `sesolve` and `mesolve`, with the loop of `recorded.py`. They fall back to QuTiP's loop for operators given as functions and for distributed states.
-- `CuIntegratorVern7`, `CuIntegratorVern9`, `CuIntegratorTsit5`: Wrap QuTiP's Runge-Kutta integrators. Used by `mcsolve`.
+- `CuIntegratorVern7`, `CuIntegratorVern9`, `CuIntegratorTsit5`: QuTiP's integrators with the loop of `recorded.py`. `mcsolve`, operators given as functions and distributed states keep QuTiP's own loop.
 - Convert state to `CuState` on entry, wrap system as `CuQobjEvo`. QuTiP gives them the solver (`rhs_format = "solver"`), because they need its operator and not only a function.
 - `Result(qt_Result)`: Custom result class that computes expectation values on GPU via `CuQobjEvo.expect`.
 - `CuMCIntegrator`: Monte Carlo integrator wrapper for `mcsolve`.

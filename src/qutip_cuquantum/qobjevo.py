@@ -83,14 +83,16 @@ class CuQobjEvo(QobjEvo):
         """The terms with known matrices; others are left to cuDensityMat."""
         oper = qobj.data.copy(shallow=True)
         oper._update_hilbert(self._modes)
-        others = oper.copy(shallow=True)
-        others.terms = [term for term in oper.terms if not is_fixed(term)]
-        if others.terms:
+        fixed, others = [], []
+        for term in oper.terms:
+            (fixed if is_fixed(term) else others).append(term)
+        if others:
+            oper.terms = others
             self.functions.append((
-                others.to_OperatorTerm(self.dual),
+                oper.to_OperatorTerm(self.dual),
                 1. if coeff is None else wrap_coeff(coeff),
             ))
-        return [term for term in oper.terms if is_fixed(term)]
+        return fixed
 
     @cached_property
     def operator(self):

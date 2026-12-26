@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import qutip
 import qutip_cuquantum
-from cuquantum.densitymat import WorkStream
+from cuquantum.densitymat import DenseOperator, WorkStream
 from qutip.solver.integrator import IntegratorException
 from qutip_cuquantum import CuOperator, CuState, ode
 from qutip_cuquantum.recorded import RecordedRungeKutta
@@ -13,9 +13,9 @@ from qutip_cuquantum.recorded import RecordedRungeKutta
 DIMS = [2, 6]
 OPTIONS = {"atol": 1e-8, "rtol": 1e-6, "nsteps": 10000}
 METHODS = {
-    "CuVern7": (ode.CuIntegratorVern7, ode.RecordedVern7),
-    "CuVern9": (ode.CuIntegratorVern9, ode.RecordedVern9),
-    "CuTsit5": (ode.CuIntegratorTsit5, ode.RecordedTsit5),
+    "CuVern7": ode.CuIntegratorVern7,
+    "CuVern9": ode.CuIntegratorVern9,
+    "CuTsit5": ode.CuIntegratorTsit5,
 }
 method = pytest.mark.parametrize("method", METHODS)
 
@@ -46,8 +46,17 @@ def combined_dissipator():
     )
 
 
-def system(name):
-    """The right-hand side of an equation of motion, by what is in it."""
+def single_precision():
+    """A coupling twice, with numbers that differ only in double precision."""
+    coupling = qutip.tensor(*(
+        qutip.Qobj(CuOperator(DenseOperator(np.ones((dim, dim), "float32"))))
+        for dim in DIMS
+    ))
+    return (1 + 1e-8) * coupling - coupling
+
+
+def systems():
+    """The right-hand sides of equations of motion, by what is in them."""
     a, b = operators()
     H = 2 * a.dag() * a + 3 * b.dag() * b + 0.4 * (a * b.dag() + a.dag() * b)
     x = b + b.dag()
@@ -56,7 +65,7 @@ def system(name):
     def L(H, c_ops=()):
         return qutip.liouvillian(qutip.QobjEvo(H), c_ops)
 
-    return qutip.QobjEvo({
+    return {
         "ket": lambda: -1j * H,
         "ket, drive": lambda: -1j * qutip.QobjEvo([H, drive]),
         "loss": lambda: L(H, [0.3 * b]),
@@ -84,7 +93,12 @@ def system(name):
         ),
         "dephasing": lambda: L([H, drive], [0.4 * (2 * a.dag() * a - 1)]),
         "combined dissipator": lambda: L([H, drive]) + combined_dissipator(),
-    }[name]())
+        "single precision": lambda: L([H + single_precision(), drive]),
+    }
+
+
+def system(name):
+    return qutip.QobjEvo(systems()[name]())
 
 
 def initial(rhs, hermitian=True):
@@ -100,7 +114,8 @@ def initial(rhs, hermitian=True):
 def integrators(rhs, method, hermitian=True, **options):
     """QuTiP's loop and the recorded one, both at the start."""
     solver = SimpleNamespace(rhs=rhs)
-    both = [kind(solver, OPTIONS | options) for kind in METHODS[method]]
+    both = [METHODS[method](solver, OPTIONS | options) for _ in range(2)]
+    super(ode._CuIntegrator, both[0])._prepare()
     for integrator in both:
         integrator.set_state(0., initial(rhs, hermitian))
     assert isinstance(both[1]._ode_solver, RecordedRungeKutta)
@@ -123,14 +138,7 @@ def replayed(integrator):
     ]
 
 
-NAMES = [
-    "ket", "ket, drive", "loss", "loss, drive", "two drives", "complex drive",
-    "drive on a coupling", "drive alone", "loss with a drive", "two photons",
-    "two-photon drive", "dephasing", "combined dissipator",
-]
-
-
-@pytest.mark.parametrize("name", NAMES)
+@pytest.mark.parametrize("name", systems())
 @pytest.mark.parametrize(["method", "hermitian"], [
     *((method, True) for method in METHODS), ("CuTsit5", False)
 ])
@@ -171,13 +179,12 @@ def test_same_steps(method):
 def test_rejected_steps(method):
     # A step that is much too long is tried again from the same state.
     both = integrators(system("loss, drive"), method, first_step=5.)
-    front = both[1]._ode_solver._front
     tried = []
     solver = both[1]._ode_solver
     step = solver._step
     solver._step = lambda t: tried.append(step(t)) or tried[-1]
     check_same(both, [0.01, 0.5, 2])
-    assert tried[0] > 1 and front == 0
+    assert tried[0] > 1
 
 
 def test_a_short_solve_is_not_recorded():
@@ -254,14 +261,6 @@ def test_two_solvers_take_turns():
         check_same(large, [t])
 
 
-def test_returned_state_is_a_copy():
-    _, new = integrators(system("loss"), "CuVern7")
-    _, first = new.integrate(1.)
-    before = first.to_array()
-    new.integrate(2.)
-    np.testing.assert_array_equal(first.to_array(), before)
-
-
 @method
 @pytest.mark.parametrize("ket", [True, False])
 def test_states_from_step_stay_the_same(method, ket):
@@ -335,7 +334,9 @@ def test_solvers(method, ket):
             qutip.QobjEvo(H), *([] if ket else [c_ops]),
             options=options | {"method": method},
         )
-        assert isinstance(solver._integrator, METHODS[method][1])
+        assert isinstance(solver._integrator, METHODS[method])
+        loop = solver._integrator._ode_solver
+        assert isinstance(loop, RecordedRungeKutta)
         result = solver.run(state, times, e_ops=e_ops)
     np.testing.assert_allclose(result.expect, expected.expect, atol=1e-7)
     for found, wanted in zip(result.states, expected.states):

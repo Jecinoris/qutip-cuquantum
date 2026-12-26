@@ -10,25 +10,18 @@ def wrap_coeff(coeff):
     return CPUCallback(lambda t, _: coeff(t))
 
 
-def _wrap_callable(func):
-    sample = func(0)
-    shape = sample._dims._get_tensor_shape()
-    perm = sample._dims._get_tensor_perm()
-
-    def wrapped(t, _=None):
-        # TODO: Should we make this a class for pickling?
-        return func(t).full().reshape(*shape).transpose(*perm)
-
-    return DenseOperator(wrapped(0), CPUCallback(wrapped))
-
-
 def _as_function(element):
     """The whole element as one callback, which gives its full matrix."""
-    def value(t):
-        return element.qobj(t) * element.coeff(t)
+    dims = element.qobj(0)._dims
+    shape, perm = dims._get_tensor_shape(), dims._get_tensor_perm()
 
-    oper = _wrap_callable(value)
-    return Qobj(CuOperator(oper), dims=element.qobj(0)._dims)
+    def value(t, _):
+        # TODO: Should we make this a class for pickling?
+        matrix = (element.qobj(t) * element.coeff(t)).full()
+        return matrix.reshape(*shape).transpose(*perm)
+
+    oper = DenseOperator(value(0, None), CPUCallback(value))
+    return Qobj(CuOperator(oper), dims=dims)
 
 
 def _as_qobj(element):
