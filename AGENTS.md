@@ -94,21 +94,22 @@ with qutip_cuquantum.CuQuantumBackend(WorkStream()):
 
 - `CuQobjEvo(QobjEvo)`: Wraps a time-dependent Hamiltonian for GPU.
 - Converts list-based QobjEvo into cuQuantum `Operator` with `CPUCallback` coefficients, after simplifying its terms.
-- Key methods: `matmul_data(t, state)`, `expect_data(t, state)`, `arguments(args)`. New arguments change the coefficients in `parts`, and the operator stays, unless some of it is given as functions.
+- Key methods: `matmul_data(t, state)`, `expect_data(t, state)`, `update(qobjevo)`. QuTiP changes the arguments in the solver's own `QobjEvo` and then resets the integrator, which calls `update` to take the new coefficients from there. The operator stays, unless some of it is given as functions.
 - Uses `prepare_action()` / `compute_action()` from cuQuantum.
 
 ### `products.py` — Simplified Terms
 
 - `simplify(terms, dims)`: turns the terms of a `CuOperator` into `Product`s: no identities, no zeros, factors on the same modes multiplied, terms of one factor added up. Relaxation channels are not combined.
 - `place_identity`: a term that is a number times the identity goes into an operator on one mode.
-- `halve`: half of a superoperator, if every product has its mirror image. Coefficients are compared by QuTiP's marks, arrays entry by entry, and never evaluated.
+- `in_adjoint_pairs`: whether an operator is Hermitian because the adjoint of every product is there too. If not, `isherm` compares the full matrix.
+- `halve`: half of a superoperator, if every product has its mirror image. Matrices are compared entry by entry, up to rounding. Coefficients are compared exactly and never evaluated.
 - `factor_arrays`: chooses the storage, by diagonals or as a full matrix, from the matrix itself.
 
 ### `ode.py` — Integrators
 
 - `RecordedVern7`, `RecordedVern9`, `RecordedTsit5`: Used by `sesolve` and `mesolve`, with the loop of `recorded.py`. They fall back to QuTiP's loop for operators given as functions and for distributed states.
 - `CuIntegratorVern7`, `CuIntegratorVern9`, `CuIntegratorTsit5`: Wrap QuTiP's Runge-Kutta integrators. Used by `mcsolve`.
-- Convert state to `CuState` on entry, wrap system as `CuQobjEvo`.
+- Convert state to `CuState` on entry, wrap system as `CuQobjEvo`. QuTiP gives them the solver (`rhs_format = "solver"`), because they need its operator and not only a function.
 - `Result(qt_Result)`: Custom result class that computes expectation values on GPU via `CuQobjEvo.expect`.
 - `CuMCIntegrator`: Monte Carlo integrator wrapper for `mcsolve`.
 
@@ -124,7 +125,7 @@ with qutip_cuquantum.CuQuantumBackend(WorkStream()):
 ### `callable.py` — Coefficient Wrapping
 
 - `wrap_coeff(coeff)`: Wraps scalar coefficient functions for cuQuantum callbacks.
-- `wrap_funcelement(element, ...)`: Wraps function-based operator elements that return a `Qobj`.
+- `wrap_funcelement(element, ...)`: Wraps function-based operator elements that return a `Qobj`. Each function becomes a callback, and QuTiP's own products and transformations then apply to it.
 
 ### `kernels.py` — Compiled Kernels on Disk
 
@@ -148,9 +149,10 @@ with qutip_cuquantum.CuQuantumBackend(WorkStream()):
 
 | Package | Version | Purpose |
 |---------|---------|---------|
-| `qutip` | `>=5.2.1` | Core quantum framework |
+| `qutip` | `>=5.4.0` | Core quantum framework |
+| `platformdirs` | any | Without it, QuTiP has no folder for files such as compiled kernels |
 | `cupy` | CUDA-version specific | GPU arrays, GPU memory |
-| `cuquantum-python` | CUDA-version specific | cuQuantum Python bindings |
+| `cuquantum-python` | `>=26.12`, CUDA-version specific | cuQuantum Python bindings. Steps cannot be recorded with older versions, so the import refuses them. |
 | `numpy` | any | Array operations |
 | `scipy` | any | Via qutip |
 | `mpi4py` | optional | Multi-GPU / distributed |
@@ -158,8 +160,8 @@ with qutip_cuquantum.CuQuantumBackend(WorkStream()):
 | `Cython` | build-time | Compiles `qobjevo.pyx` |
 
 CUDA optional dependency groups in `pyproject.toml`:
-- `cuda11`: `cupy-cuda11x`, `cuquantum-python-cu11`
 - `cuda12`: `cupy-cuda12x`, `cuquantum-python-cu12`
+- `cuda13`: `cupy-cuda13x`, `cuquantum-python-cu13`
 
 ## Testing
 

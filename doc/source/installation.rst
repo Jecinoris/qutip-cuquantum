@@ -4,18 +4,17 @@ Installation
 
 .. _quickstart:
 
-Qutip-cuQuantum can be installed with pip, but does not have wheels on pypi and require development version of qutip
+Qutip-cuQuantum can be installed with pip, together with the packages for CUDA 13, or for CUDA 12 with ``cuda12``:
 
 .. code-block:: bash
 
-    pip install git+https://github.com/qutip/qutip.git
-    pip install git+https://github.com/qutip/qutip-cuquantum.git
+    pip install "qutip-cuquantum[cuda13]"
 
 .. _prerequisites:
 
 Prerequisites
 =============
-This package uses QuTiP, cupy and cuquantum.
+This package uses Python 3.12, QuTiP 5.4, cuQuantum Python 26.12, or newer versions of them, and cupy.
 
 We use ``pytest`` for testing.
 

@@ -23,16 +23,25 @@ class Result(qt_Result):
 
 
 class _CuIntegrator:
-    supports_blackbox: bool = False  # No feedback support
+    # QuTiP gives the solver, because the operator itself is needed.
+    rhs_format = "solver"
 
-    def __init__(self, system, options):
-        super().__init__(CuQobjEvo(system), options)
+    def __init__(self, solver, options):
+        rhs = solver.rhs
+        self._rhs = rhs() if isinstance(solver, MCSolver) else rhs
+        self.system = CuQobjEvo(self._rhs)
+        super().__init__(self.system.matmul_data, options)
         self.name = f"{self.method} with cuDensity"
 
     def set_state(self, t, state):
         state = CuState(state, self.system.hilbert_space_dims)
         self._ode_solver.set_initial_value(state, t)
         self._is_set = True
+
+    def reset(self, hard=False):
+        """Called when the solver has new arguments or options."""
+        self.system.update(self._rhs)
+        super().reset(hard)
 
 
 class CuIntegratorVern7(_CuIntegrator, qode.IntegratorVern7):
@@ -88,6 +97,12 @@ class CuMCIntegrator(MCIntegrator):
         self._is_set = False
         self.issuper = self._c_ops[0].issuper
 
+    def reset(self, hard=False):
+        for oper, rhs in zip(
+            self._c_ops + self._n_ops, self.system.c_ops + self.system.n_ops
+        ):
+            oper.update(rhs)
+        super().reset(hard)
 
 
 # mcsolve stops at random jumps, so it needs QuTiP's own loop.

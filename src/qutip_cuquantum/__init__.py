@@ -22,6 +22,14 @@ except ImportError as err:
         "https://docs.nvidia.com/cuda/cuquantum/latest/getting-started/index.html",
     ])) from err
 
+# The first version with cuDensityMat 0.8. Recording a solver's step with an
+# older one can end the whole process.
+if tuple(map(int, cuquantum.__version__.split(".")[:2])) < (26, 12):
+    raise ImportError(
+        f"cuQuantum Python {cuquantum.__version__} is too old for "
+        "qutip-cuquantum, which needs version 26.12 or newer."
+    )
+
 
 import qutip
 from qutip.core.options import QutipOptions

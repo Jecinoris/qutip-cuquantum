@@ -12,10 +12,7 @@ from scipy import sparse
 
 from cuquantum.densitymat import DenseOperator, MultidiagonalOperator
 from qutip.core import data as _data
-from qutip.core.cy.coefficient import (
-    ConjCoefficient, ConstantCoefficient, FunctionCoefficient,
-    InterCoefficient, StrFunctionCoefficient
-)
+from qutip.core.cy.coefficient import Coefficient
 
 from .operator import _oper_to_array
 from .utils import Transform
@@ -202,39 +199,99 @@ def _sorted(product):
     )
 
 
+def _same_modes(first, second):
+    return [modes for modes, _ in first.factors] == [
+        modes for modes, _ in second.factors
+    ]
+
+
 def _same_product(first, second):
     """
-    Whether two products are equal up to rounding, however their numbers are
-    spread over the factors.
+    Whether two products are equal up to rounding. Every entry is compared
+    with itself, so that a strong one cannot hide a difference in a weak one.
     """
-    if [modes for modes, _ in first.factors] != [
-        modes for modes, _ in second.factors
-    ]:
-        return False
-    number = first.number
+    return (
+        _same_modes(first, second)
+        and abs(first.number - second.number) <= 1e-12 * abs(first.number)
+        and all(
+            (abs(a - b) - 1e-12 * abs(a)).max() <= 0
+            for (_, a), (_, b) in zip(first.factors, second.factors)
+        )
+    )
+
+
+def _norm(matrix):
+    """The largest row sum, which also limits the entries of a product."""
+    return abs(matrix).sum(axis=1).max()
+
+
+def _difference(first, second):
+    """At most how far apart two entries of the products are."""
+    if not _same_modes(first, second):
+        return np.inf
+    size = abs(first.number)
+    difference = abs(first.number - second.number)
     for (_, a), (_, b) in zip(first.factors, second.factors):
-        ratio = (b.conj() * a).sum() / (b.conj() * b).sum()
-        if abs(a - ratio * b).max() > 1e-12 * abs(a).max():
-            return False
-        number = number * ratio
-    return abs(number - second.number) <= 1e-12 * abs(number)
+        difference = difference * _norm(b) + size * _norm(a - b)
+        size *= _norm(a)
+    return difference
 
 
-def _same_drive(f, g):
+def in_adjoint_pairs(terms, dims, tol):
     """
-    Whether QuTiP's coefficients are the same function. They are not
-    evaluated. QuTiP's own comparison accepts small differences in arrays.
+    Whether the adjoint of every product is also one of the products. All
+    differences together may change an entry of the sum by ``tol``.
+    """
+    rest = [_sorted(product) for product in simplify(terms, dims)]
+    while rest:
+        product = rest.pop()
+        adjoint = _sorted(Product(product.number.conjugate(), [
+            (modes, matrix.conj().T) for modes, matrix in product.factors[::-1]
+        ]))
+        # A difference from another product counts for its adjoint as well.
+        apart = [_difference(adjoint, product)]
+        apart += [2 * _difference(adjoint, other) for other in rest]
+        nearest = np.argmin(apart)
+        tol -= apart[nearest]
+        if not tol >= 0:
+            return False
+        if nearest > 0:
+            del rest[nearest - 1]
+    return True
+
+
+# Numbers from NumPy arrays are new objects each time, so they belong here.
+_PLAIN_TYPES = (
+    bool, int, float, complex, str, np.int64, np.float64, np.complex128
+)
+
+
+def same_drive(f, g):
+    """
+    Whether two of QuTiP's coefficients, or parts of them, are exactly the
+    same. They are not evaluated. QuTiP's own comparison accepts small
+    differences between arrays, and fails for arrays in the arguments.
     """
     if f is g:
         return True
-    if type(f) is not type(g):
+    kind = type(f)
+    if type(g) is not kind:
         return False
-    if isinstance(f, ConjCoefficient):
-        return _same_drive(f.conj(), g.conj())
-    if isinstance(f, InterCoefficient):
-        return all(map(np.array_equal, f.__reduce__()[1], g.__reduce__()[1]))
-    exact = FunctionCoefficient, StrFunctionCoefficient, ConstantCoefficient
-    return isinstance(f, exact) and f == g
+    if issubclass(kind, Coefficient):
+        # Without the function that makes the object from the rest.
+        return same_drive(f.__reduce__()[1:], g.__reduce__()[1:])
+    if kind is dict:
+        f, g = f.items(), g.items()
+    if kind in (dict, set, tuple, list):
+        # In order, because a function may depend on it.
+        return len(f) == len(g) and all(map(same_drive, f, g))
+    if kind is np.ndarray:
+        return (
+            f.dtype == g.dtype and not f.dtype.hasobject
+            and np.array_equal(f, g)
+        )
+    # For any other type, such as a masked array, == may leave something out.
+    return kind in _PLAIN_TYPES and f == g
 
 
 def halve(parts, dims):
@@ -255,11 +312,16 @@ def halve(parts, dims):
     while rest:
         i, product = rest.pop()
         coeff, mirror = parts[i][0], _mirror(product, dims)
-        coeff = None if coeff is None else coeff.conj()
+        try:
+            coeff = None if coeff is None else coeff.conj()
+        except Exception:
+            # QuTiP reads the annotations of functions to tell if they are
+            # real, which fails for some, such as ``np.sin``.
+            return None
 
         def is_mirror(j, other):
             return (
-                _same_drive(coeff, parts[j][0])
+                same_drive(coeff, parts[j][0])
                 and _same_product(mirror, other)
             )
 
@@ -291,6 +353,7 @@ def factor_arrays(modes, matrices, dims, dual, recorded=False):
 
     A few diagonals are stored as such, except for very small matrices. The
     limits were measured; they change the speed and not the result.
+
     A recorded action can use the main diagonal and its neighbours only. For
     any other, cuDensityMat copies a list from CPU memory in every action and
     does not keep it, so a replay would read freed memory.

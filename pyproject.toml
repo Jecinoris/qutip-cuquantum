@@ -11,7 +11,7 @@ name = "qutip-cuquantum"
 dynamic = ["version"]
 description = "cuQuantum backend for QuTiP"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 license = { file = "LICENSE" }
 keywords = ["quantum", "physics", "dynamics", "gpu", "linear-algebra"]
 authors = [
@@ -26,7 +26,8 @@ classifiers = [
     "Operating System :: Unix",
 ]
 dependencies = [
-    "qutip>=5.3.0",
+    "qutip>=5.4.0",
+    "platformdirs",
 ]
 
 # URLs for your project
@@ -36,9 +37,8 @@ Homepage = "https://qutip.org"
 Documentation = "https://qutip-cuquantum.readthedocs.io/en/latest/"
 
 [project.optional-dependencies]
-cuda11 = ["cupy-cuda11x", "cuquantum-python-cu11"]
-cuda12 = ["cupy-cuda12x", "cuquantum-python-cu12"]
-cuda13 = ["cupy-cuda13x", "cuquantum-python-cu13"]
+cuda12 = ["cupy-cuda12x", "cuquantum-python-cu12>=26.12"]
+cuda13 = ["cupy-cuda13x", "cuquantum-python-cu13>=26.12"]
 tests = ["pytest>=6.0"]
 
 [project.entry-points."qutip.family"]

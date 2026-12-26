@@ -9,15 +9,16 @@ from qutip_cuquantum.operator import CuOperator, isequal_CuOperator
 from qutip_cuquantum.state import zeros_like_cuState, CuState
 
 import qutip.core.data as _data
-import qutip.tests.core.data.test_mathematics as test_tools
+from scipy.linalg import hadamard
+from qutip.testing import mixin
 from utils import random_CuOperator, cases_cuoperator
 
-test_tools._ALL_CASES = {
+mixin.CORRECT_CASES = {
     CuOperator: cases_cuoperator,
 }
 
-test_tools._RANDOM = {
-    CuOperator: lambda hilbert: [lambda: random_CuOperator(hilbert, [2], 0)],
+mixin.WRONG_CASES = {
+    CuOperator: lambda hilbert: [lambda random_generator: random_CuOperator(hilbert, [2], 0)],
 }
 
 _unary_hilbert = [
@@ -107,16 +108,16 @@ def test_permute():
     assert np.all(rho2.full() == qutip.tensor(C, A, B).full())
 
 
-_qeye = lambda N: lambda : qutip.qeye(N)
-_destroy = lambda N: lambda : qutip.destroy(N)
+_qeye = lambda N: lambda : qutip.qeye(N, dtype=CuOperator)
+_destroy = lambda N: lambda : qutip.destroy(N, dtype=CuOperator)
 
 
 def _cplx(N):
     def func():
         return (
-            (qutip.create(N) & qutip.qeye(2))
-            + ( qutip.qeye(N) & qutip.sigmax() )
-            + ( (qutip.destroy(N) @ qutip.create(N)) & qutip.sigmay() )
+            (qutip.create(N, dtype=CuOperator) & qutip.qeye(2, dtype=CuOperator))
+            + ( qutip.qeye(N, dtype=CuOperator) & qutip.sigmax(dtype=CuOperator) )
+            + ( (qutip.destroy(N, dtype=CuOperator) @ qutip.create(N, dtype=CuOperator)) & qutip.sigmay(dtype=CuOperator) )
         )
 
     return func
@@ -137,16 +138,16 @@ def test_equal(left, right, expected):
     assert (isequal_CuOperator(left.data, right.data)) is expected
 
 
-class TestAdd(test_tools.TestAdd):
+class TestAdd(mixin.TestAdd):
     specialisations = [
-        pytest.param(lambda x, y, s=1.: x + y * s, CuOperator, CuOperator, CuOperator),
+        pytest.param(lambda x, y, scale=1.: x + y * scale, CuOperator, CuOperator, CuOperator),
     ]
 
     shapes = _compatible_hilbert
     bad_shapes = _imcompatible_hilbert
 
 
-class TestSub(test_tools.TestSub):
+class TestSub(mixin.TestSub):
     specialisations = [
         pytest.param(lambda x, y: x - y, CuOperator, CuOperator, CuOperator),
     ]
@@ -155,7 +156,7 @@ class TestSub(test_tools.TestSub):
     bad_shapes = _imcompatible_hilbert
 
 
-class TestMatmul(test_tools.TestMatmul):
+class TestMatmul(mixin.TestMatmul):
     specialisations = [
         pytest.param(
             lambda x, y, scale=1.: x @ y * scale,
@@ -166,16 +167,16 @@ class TestMatmul(test_tools.TestMatmul):
     bad_shapes = _imcompatible_hilbert
 
 
-class TestMul(test_tools.TestMul):
+class TestMul(mixin.TestMul):
     specialisations = [
-        pytest.param(lambda op, scale: op * scale, CuOperator, CuOperator),
+        pytest.param(lambda op, value: op * value, CuOperator, CuOperator),
     ]
 
     shapes = _unary_hilbert
     bad_shapes = []
 
 
-class TestNeg(test_tools.TestNeg):
+class TestNeg(mixin.TestNeg):
     specialisations = [
         pytest.param(lambda op: -op, CuOperator, CuOperator),
     ]
@@ -184,7 +185,7 @@ class TestNeg(test_tools.TestNeg):
     bad_shapes = []
 
 
-class TestAdjoint(test_tools.TestAdjoint):
+class TestAdjoint(mixin.TestAdjoint):
     specialisations = [
         pytest.param(lambda op: op.adjoint(), CuOperator, CuOperator),
     ]
@@ -193,7 +194,7 @@ class TestAdjoint(test_tools.TestAdjoint):
     bad_shapes = []
 
 
-class TestConj(test_tools.TestConj):
+class TestConj(mixin.TestConj):
     specialisations = [
         pytest.param(lambda op: op.conj(), CuOperator, CuOperator),
     ]
@@ -202,7 +203,7 @@ class TestConj(test_tools.TestConj):
     bad_shapes = []
 
 
-class TestTranspose(test_tools.TestTranspose):
+class TestTranspose(mixin.TestTranspose):
     specialisations = [
         pytest.param(lambda op: op.transpose(), CuOperator, CuOperator),
     ]
@@ -211,7 +212,7 @@ class TestTranspose(test_tools.TestTranspose):
     bad_shapes = []
 
 
-class TestKron(test_tools.TestKron):
+class TestKron(mixin.TestKron):
     specialisations = [
         pytest.param(_data.kron, CuOperator, CuOperator, CuOperator),
     ]
@@ -282,10 +283,97 @@ def test_isherm():
     assert _data.isherm(B.data)
     assert _data.isherm(((A & qutip.qeye(4)) + (qutip.qeye(3) & B)).data)
     assert _data.isherm(((A & qutip.qeye(4)) * (qutip.qeye(3) & B)).data)
-    C = qutip.rand_stochastic(3, density=1, dtype="CuOperator")
+    # Without a seed, this is now and then a symmetric matrix.
+    C = qutip.rand_stochastic(3, density=1, dtype="CuOperator", seed=1)
     assert _data.isherm(C.data) == False
     assert _data.isherm((A @ C).data) == False
     assert _data.isherm(((C & qutip.qeye(4)) * (qutip.qeye(3) & B)).data) == False
+
+
+def _modes(*dims):
+    return [
+        qutip.tensor(*(
+            (qutip.destroy if i == mode else qutip.qeye)(
+                dim, dtype="CuOperator"
+            ) for i, dim in enumerate(dims)
+        )) for mode in range(len(dims))
+    ]
+
+
+def test_isherm_of_products():
+    a, b = _modes(3, 4)
+    x, H = a + a.dag(), 6 * a.dag() * a + 7 * b.dag() * b
+    for oper in [
+        H, x, 1j * (a - a.dag()), a * b.dag() + a.dag() * b, x * (b + b.dag()),
+        1j * (a * b.dag() - a.dag() * b), (a + b) * (a + b).dag(), 0 * a,
+        1j * qutip.liouvillian(H), qutip.qeye([3, 4], dtype="CuOperator"),
+    ]:
+        assert _data.isherm(oper.data) is True
+    for oper in [
+        a, 1j * H, a * b.dag(), a * b.dag() - a.dag() * b, x + a, H * x,
+        qutip.liouvillian(H),
+        # Small losses, which QuTiP's other formats notice as well.
+        H - 1e-5j * b.dag() * b, H - 1e-9j * b.dag() * b,
+    ]:
+        assert _data.isherm(oper.data) is False
+
+
+def test_isherm_tolerance():
+    """It is for the difference of two entries, whatever else is there."""
+    oper = qutip.Qobj([[1e4, 1e-9], [0, 1]]).to("CuOperator").data
+    assert _data.isherm(oper) is False
+    assert _data.isherm(oper, 1e-12) is False
+    assert _data.isherm(oper, 1e-8) is True
+    # Less than the rounding of the largest entry.
+    oper = qutip.Qobj([[1e6, 1e-10], [0, 1]]).to("CuOperator").data
+    assert _data.isherm(oper) is False
+
+
+def test_isherm_tolerance_is_for_the_sum():
+    z = qutip.sigmaz(dtype="CuOperator")
+    one = qutip.qeye(2, dtype="CuOperator")
+    oper = (1 + 0.4e-6j) * ((z & one) + (one & z))
+    # Each of the two is off by 0.8e-6, and an entry of the sum by 1.6e-6.
+    assert _data.isherm(oper.data, 1e-6) is False
+    assert _data.isherm(oper.data, 2e-6) is True
+
+
+def test_isherm_tolerance_with_factors_on_the_same_mode():
+    """The entries of a product of matrices can be larger than theirs."""
+    middle = qutip.Qobj(
+        CuOperator(
+            _data.Dense(np.full((64, 64), 1e-3 + 1e-7j)), mode=(0, 1),
+            hilbert_dims=(8, 8),
+        ), dims=[[8, 8]] * 2,
+    )
+    outer = qutip.Qobj(hadamard(8) / 8**0.5).to("CuOperator")
+    outer = outer & qutip.qeye(8, dtype="CuOperator")
+    oper = (outer @ middle @ outer).data
+    assert _data.isherm(oper, 1e-6) is False
+    assert _data.isherm(oper, 2e-6) is True
+
+
+def test_isherm_without_pairs():
+    """A sum can be Hermitian although its products do not come in pairs."""
+    a, b = _modes(3, 4)
+    x, y = a + a.dag(), b + b.dag()
+    oper = (x + 1j * a) * y - 1j * a * (y + b) + 1j * a * b
+    assert _data.isherm(oper.data) is True
+
+
+def test_isherm_does_not_need_the_full_matrix(monkeypatch):
+    modes = _modes(*[4] * 9)
+    H = sum(a.dag() * a for a in modes) + sum(
+        a.dag() * b + a * b.dag() for a, b in zip(modes, modes[1:])
+    )
+    # Operators in a numerical basis are only Hermitian up to rounding.
+    basis = qutip.rand_unitary(4, seed=1).full()
+    local = basis @ np.diag(np.arange(4)) @ basis.conj().T
+    assert (local != local.conj().T).any()
+    one = qutip.qeye([4] * 8, dtype="CuOperator")
+    H += (qutip.Qobj(local).to("CuOperator") & one) @ (modes[1].dag() + modes[1])
+    monkeypatch.setattr(CuOperator, "to_array", None)
+    assert _data.isherm(H.data) is True
 
 
 @pytest.fixture(params=[

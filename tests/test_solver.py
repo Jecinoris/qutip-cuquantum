@@ -153,3 +153,80 @@ def test_mcsolve():
     assert len(result.expect[0]) == 11
 
 
+@pytest.mark.parametrize("option", ["store_states", "store_final_state"])
+def test_mcsolve_average_of_states(option):
+    a, b = (
+        qutip.destroy(2) & qutip.qeye(3), qutip.qeye(2) & qutip.destroy(3)
+    )
+    H = b.dag() * b + 0.4 * (a * b.dag() + a.dag() * b)
+    dense = [qutip.Qobj(oper.full(), dims=oper.dims) for oper in (H, b)]
+
+    def solve(H, b, method):
+        result = qutip.mcsolve(
+            H, qutip.basis([2, 3], [1, 1]), np.linspace(0, 2, 5),
+            c_ops=[0.5 * b], ntraj=5, seeds=1, options={
+                option: True, "method": method, "map": "serial",
+                "atol": 1e-9, "rtol": 1e-7, "progress_bar": "",
+            }
+        )
+        if option == "store_states":
+            return [state.full() for state in result.average_states]
+        return [result.average_final_state.full()]
+
+    found = solve(H, b, "CuVern7")
+    qutip_cuquantum.set_as_default(reverse=True)
+    try:
+        expected = solve(*dense, "vern7")
+    finally:
+        qutip_cuquantum.set_as_default(cudm_ctx)
+    np.testing.assert_allclose(found, expected, atol=1e-7)
+
+
+@pytest.mark.parametrize("solve", [qutip.mesolve, qutip.mcsolve])
+def test_jump_as_function(solve):
+    a, b = (
+        qutip.destroy(2) & qutip.qeye(3), qutip.qeye(2) & qutip.destroy(3)
+    )
+    H = b.dag() * b + 0.4 * (a * b.dag() + a.dag() * b)
+    options = {"atol": 1e-9, "rtol": 1e-7, "progress_bar": ""}
+    more = {}
+    if solve is qutip.mcsolve:
+        options["map"], more = "serial", {"ntraj": 5, "seeds": 1}
+    function = qutip.QobjEvo(lambda t: (0.5 + 0.1 * np.cos(t)) * b)
+    driven = qutip.QobjEvo([b, lambda t: 0.5 + 0.1 * np.cos(t)])
+    found, expected = (
+        solve(
+            H, qutip.basis([2, 3], [1, 1]), np.linspace(0, 2, 5),
+            c_ops=[c_op], e_ops=[a.dag() * a], options=options, **more
+        ).expect for c_op in (function, driven)
+    )
+    np.testing.assert_allclose(found, expected, atol=1e-7)
+
+
+def test_mcsolve_with_new_arguments():
+    """They reach the drive and the jumps."""
+    b = qutip.qeye(2) & qutip.destroy(3)
+    H = qutip.QobjEvo(
+        [b.dag() * b, [b + b.dag(), lambda t, A: A * np.cos(t)]],
+        args={"A": 0.1},
+    )
+    jump = qutip.QobjEvo([b, lambda t, g: g], args={"g": 0.1})
+    options = {
+        "atol": 1e-9, "rtol": 1e-7, "progress_bar": "", "map": "serial"
+    }
+
+    def run(solver, args=None):
+        return solver.run(
+            qutip.basis([2, 3], [1, 1]), np.linspace(0, 2, 5), ntraj=5,
+            seeds=1, args=args, e_ops=[b.dag() * b],
+        ).expect
+
+    args = {"A": 0.6, "g": 0.7}
+    solver = qutip.MCSolver(H, [jump], options=options)
+    before, found = run(solver), run(solver, args)
+    fresh = qutip.MCSolver(
+        qutip.QobjEvo(H, args=args), [qutip.QobjEvo(jump, args=args)],
+        options=options,
+    )
+    np.testing.assert_allclose(found, run(fresh), atol=1e-7)
+    assert abs(np.array(found) - before).max() > 0.01

@@ -9,20 +9,19 @@ This backend is specifically designed for simulating **large, composite quantum 
 qutip-cuquantum is available on pypi.
 
 ```
-pip install -U qutip>=5.2.1
 pip install qutip-cuquantum
 ```
 
 
-It require cuquantum to be installed at runtime.
+It requires Python 3.12, QuTiP 5.4 and cuQuantum Python 26.12, or newer versions of them.
 If you have cuda already installed, you can install dependencies with:
 
 ```
-pip install qutip-cuquantum[cuda11]
+pip install qutip-cuquantum[cuda12]
 ```
 or
 ```
-pip install qutip-cuquantum[cuda12]
+pip install qutip-cuquantum[cuda13]
 ```
 
 If it does not work, you may need to install cuQuantum yourself,

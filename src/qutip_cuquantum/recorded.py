@@ -285,7 +285,6 @@ class RecordedRungeKutta:
         self._errors = cp.zeros(state.storage.size)
         self._error = cp.zeros(())
         self._error_on_cpu = cupyx.zeros_pinned(1)
-        self._out = new_state(user)
         self._size = math.prod(state.hilbert_space_dims)
         # Without parameters, every action would upload an empty array.
         self._no_parameters = cp.zeros((1, 1), order="F")
@@ -353,6 +352,13 @@ class RecordedRungeKutta:
         # The last derivative becomes the first by changing places with it.
         last = self.steps - 1
         return [self._k[last], *self._k[1:last], self._k[0]]
+
+    def _new_output(self, like):
+        """
+        Memory for the next state to return. QuTiP does not copy the density
+        matrices that ``MESolver.step`` returns, so each needs its own.
+        """
+        self._out = like.clone(cp.empty_like(like.storage))
 
     def _run(self, work, start):
         """Do the work of a step that starts at this end: record or replay."""
@@ -434,6 +440,7 @@ class RecordedRungeKutta:
         device, stream = self._on_gpu()
         with device, stream:
             self._ends[0].storage[:] = state.storage
+            self._new_output(state)
             self._out.storage[:] = state.storage
             mirrored = bool(self._can_mirror(self._ends[0]))
             if mirrored != self._mirrored:
@@ -577,6 +584,7 @@ class RecordedRungeKutta:
                     break
             if not self.successful():
                 return
+            self._new_output(self._out)
             if self._t_front > t:
                 self._state_between(t)
             else:

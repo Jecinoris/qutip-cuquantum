@@ -469,4 +469,5 @@ Registered CuOperator operations
      - Materializes both operators to dense to compare; expensive
    * - ``isherm(CuOperator)``
      - ``bool``
-     - Materializes operator to dense to check; expensive
+     - Looks for the adjoint of each product. Only if one is missing, materializes
+       the operator to dense to check, which is expensive

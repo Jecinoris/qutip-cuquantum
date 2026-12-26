@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import cupy as cp
 import numpy as np
 import pytest
@@ -97,7 +99,8 @@ def initial(rhs, hermitian=True):
 
 def integrators(rhs, method, hermitian=True, **options):
     """QuTiP's loop and the recorded one, both at the start."""
-    both = [kind(rhs, OPTIONS | options) for kind in METHODS[method]]
+    solver = SimpleNamespace(rhs=rhs)
+    both = [kind(solver, OPTIONS | options) for kind in METHODS[method]]
     for integrator in both:
         integrator.set_state(0., initial(rhs, hermitian))
     assert isinstance(both[1]._ode_solver, RecordedRungeKutta)
@@ -220,8 +223,9 @@ def test_new_arguments_between_steps(method, ket):
     parts = solver._operator, dict(solver._graphs)
     assert any(replayed(both[1]))
     for i, amplitude in enumerate([0.7, -0.4j, 0.2 + 0.5j], 1):
+        rhs.arguments({"A": amplitude})
         for each in both:
-            each.arguments({"A": amplitude})
+            each.reset()
         check_same(both, [0.5 * i + 0.25, 0.5 * i + 0.5])
     assert solver._operator is parts[0]
     assert solver._mirrored == (not ket)
@@ -256,10 +260,27 @@ def test_returned_state_is_a_copy():
     before = first.to_array()
     new.integrate(2.)
     np.testing.assert_array_equal(first.to_array(), before)
-    _, inside = new.integrate(3., copy=False)
-    before = inside.to_array()
-    new.integrate(4.)
-    assert not np.array_equal(inside.to_array(), before)
+
+
+@method
+@pytest.mark.parametrize("ket", [True, False])
+def test_states_from_step_stay_the_same(method, ket):
+    """QuTiP does not copy the density matrices that ``step`` returns."""
+    a, b = operators()
+    H = b.dag() * b + 0.3 * (a * b.dag() + a.dag() * b)
+    options = {"method": method, "normalize_output": False}
+    solver = (
+        qutip.SESolver(H, options=options) if ket
+        else qutip.MESolver(H, [0.2 * b], options=options)
+    )
+    start, states, before = qutip.basis(DIMS, [1, 0]), [], []
+    for _ in range(2):
+        solver.start(start, 0.)
+        for t in (0.2, 0.7, 5.):
+            states.append(solver.step(t))
+            before.append(states[-1].full())
+    for state, expected in zip(states, before):
+        np.testing.assert_array_equal(state.full(), expected)
 
 
 @pytest.mark.parametrize(["options", "message"], [
@@ -295,7 +316,9 @@ def test_solvers(method, ket):
     H = [b.dag() * b + 0.3 * (a * b.dag() + a.dag() * b), [
         b + b.dag(), lambda t: 0.5 * np.cos(t)
     ]]
-    state, times = qutip.basis(DIMS, [1, 0]).to("dense"), np.linspace(0, 5, 9)
+    # With a relative phase, so that its density matrix is not symmetric.
+    state = (qutip.basis(DIMS, [1, 0]) + 1j * qutip.basis(DIMS, [0, 1])).unit()
+    state, times = state.to("dense"), np.linspace(0, 5, 9)
     c_ops, e_ops = [] if ket else [0.2 * b], [a.dag() * a, b]
     options = {
         "atol": 1e-10, "rtol": 1e-8, "nsteps": 10000, "progress_bar": "",

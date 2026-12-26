@@ -7,8 +7,9 @@ from cuquantum.densitymat import (
 )
 from qutip_cuquantum import CuOperator, CuQobjEvo, CuState
 from qutip_cuquantum.operator import ProdTerm, Term
-from qutip_cuquantum.products import halve
+from qutip_cuquantum.products import halve, same_drive
 from qutip_cuquantum.utils import Transform
+from scipy import sparse
 
 from utils import random_CuOperator
 
@@ -260,15 +261,16 @@ def test_new_arguments():
     state = random_state((3, 4), ket=False)
     column = state.reshape((-1, 1), order="F")
     state = CuState(qutip.core.data.Dense(state), (3, 4))
-    tested = CuQobjEvo(system(1., 1.))
+    source = system(1., 1.)
+    tested = CuQobjEvo(source)
     before = tested.matmul_data(0.3, state).to_array()
     operator = tested.operator
-    for change, now in [
-        (lambda: tested.arguments({"w": 2.}), (2., 1.)),
-        (lambda: tested.arguments(A=0.5j), (2., 0.5j)),
-        (lambda: tested.arguments({"A": 3.}, A=1., w=4.), (4., 3.)),
+    for args, now in [
+        ({"w": 2.}, (2., 1.)), ({"A": 0.5j}, (2., 0.5j)),
+        ({"A": 3., "w": 4.}, (4., 3.)),
     ]:
-        change()
+        source.arguments(args)
+        tested.update(source)
         found = tested.matmul_data(0.3, state).to_array()
         assert abs(found - before).max() > 0.01
         np.testing.assert_allclose(
@@ -287,13 +289,85 @@ def test_new_arguments_for_functions():
     state = random_state((3, 4), ket=True)
     tested = CuQobjEvo(system)
     for w in (1., 3.):
-        tested.arguments(w=w)
+        system.arguments(w=w)
+        tested.update(system)
         found = tested.matmul_data(
             0.3, CuState(qutip.core.data.Dense(state), (3, 4))
         )
         np.testing.assert_allclose(
-            found.to_array(), system(0.3, w=w).full() @ state, atol=1e-12
+            found.to_array(), system(0.3).full() @ state, atol=1e-12
         )
+
+
+def test_drives_that_become_equal():
+    """New arguments must not mix up drives that were different before."""
+    a, b = on(0, qutip.destroy(3), (3, 4)), on(1, qutip.destroy(4), (3, 4))
+
+    def drive(t, w):
+        return np.cos(w * t)
+
+    source = qutip.QobjEvo([
+        [b + b.dag(), qutip.coefficient(drive, args={"w": 1.})],
+        [a + a.dag(), qutip.coefficient(drive, args={"w": 2.})],
+        [a.dag() * a, lambda t: t],
+    ])
+    state = random_state((3, 4), ket=True)
+    tested = CuQobjEvo(source)
+    for args in ({}, {"w": 3.}, {"w": 5.}):
+        source.arguments(args)
+        tested.update(source)
+        found = tested.matmul_data(
+            0.3, CuState(qutip.core.data.Dense(state), (3, 4))
+        )
+        np.testing.assert_allclose(
+            found.to_array(), source(0.3).full() @ state, atol=1e-12
+        )
+
+
+def functions():
+    """Operators given as functions, by what is done with them."""
+    a, b = on(0, qutip.destroy(3), (3, 4)), on(1, qutip.destroy(4), (3, 4))
+    f = qutip.QobjEvo(lambda t: np.exp(1j * t) * a + t * b)
+    g = qutip.QobjEvo([b, lambda t: np.exp(0.3j * t)])
+    return {
+        "scaled, dag": lambda: (2j * f).dag(),
+        "conj": f.conj,
+        "trans": f.trans,
+        "other format": lambda: f.to("csr"),
+        "product in another format": lambda: (1j * f @ a).to("dense").dag(),
+        "f @ a, dag": lambda: (f @ a).dag(),
+        "i f @ b, conj": lambda: (1j * f @ b).conj(),
+        "f @ f.dag()": lambda: f @ f.dag(),
+        "f @ drive": lambda: f @ g,
+        "drive @ f, dag": lambda: (g @ f).dag(),
+        "sum": lambda: f + f.dag() + a.dag() * a,
+        "liouvillian": lambda: qutip.liouvillian(f + f.dag()),
+        "dissipator": lambda: qutip.lindblad_dissipator(f),
+        "dissipator of two": lambda: qutip.lindblad_dissipator(f, 1j * f @ a),
+        "dissipator of a product": lambda: qutip.lindblad_dissipator(f @ g),
+    }
+
+
+@pytest.mark.parametrize("name", functions())
+def test_functions(name):
+    system = functions()[name]()
+    state = random_state((3, 4), ket=not system.issuper)
+    tested = CuQobjEvo(system)
+    for t in (0., 0.7):
+        found = tested.matmul_data(
+            t, CuState(qutip.core.data.Dense(state), (3, 4))
+        )
+        column = state.reshape((-1, 1), order="F")
+        np.testing.assert_allclose(
+            found.to_array().reshape((-1, 1), order="F"),
+            system(t).full() @ column, atol=1e-12,
+        )
+
+
+def test_function_that_gives_diagonals():
+    """QuTiP's format for ladder operators; one diagonal is empty at first."""
+    n, a = (oper(4, dtype="dia") for oper in (qutip.num, qutip.destroy))
+    check_action(qutip.QobjEvo(lambda t: n + np.sin(t) * a), (4,))
 
 
 def test_expectation_values_and_actions_in_turn():
@@ -352,6 +426,15 @@ def paired_systems():
     ])
     signs = qutip.Qobj(np.diag([1., -1., 1.]))
     yield "dephasing", L(H, [0.3 * on(0, signs, dims)])
+    # Each number taken from an array is a new object.
+    turning, rates = lambda t, w, size: size * np.exp(1j * w * t), np.ones(1)
+    yield "numbers from an array", L([H, [b, qutip.coefficient(
+        turning, args={"w": rates[0], "size": 0.5}
+    )], [b.dag(), qutip.coefficient(
+        turning, args={"size": 0.5, "w": rates[0]}
+    ).conj()]])
+    # As if the two sides were calculated in a different order.
+    yield "equal up to rounding", L(H) + 1e-15j * qutip.spre(b.dag() * b)
 
 
 def unpaired_systems():
@@ -373,12 +456,21 @@ def unpaired_systems():
         -1j * qutip.QobjEvo([qutip.spre(b), drive])
         + 1j * qutip.QobjEvo([qutip.spost(b.dag()), almost])
     )
+    yield "weak term beside a strong one", (
+        qutip.liouvillian(1e6 * b.dag() * b)
+        + 1e-7 * qutip.spre(on(1, qutip.basis(4, 0).proj(), dims))
+    )
+    # QuTiP cannot tell whether this function is real.
+    yield "function without annotations", qutip.QobjEvo(
+        [qutip.liouvillian(H), [qutip.liouvillian(b + b.dag()), np.sin]]
+    )
 
 
 @pytest.mark.parametrize("name", [
     "constant", "two operators in one channel", "loss in H", "function",
     "complex functions", "drive without its adjoint", "real array",
-    "complex array", "sum of functions", "dephasing",
+    "complex array", "sum of functions", "dephasing", "numbers from an array",
+    "equal up to rounding",
 ])
 def test_half_and_its_mirror_image(name):
     system = CuQobjEvo(qutip.QobjEvo(dict(paired_systems())[name]))
@@ -402,8 +494,78 @@ def test_half_and_its_mirror_image(name):
 
 @pytest.mark.parametrize("name", [
     "rate depends on time", "one side only", "counting", "damaged",
-    "arrays that almost match",
+    "arrays that almost match", "weak term beside a strong one",
+    "function without annotations",
 ])
 def test_no_half_without_all_mirror_images(name):
     system = CuQobjEvo(qutip.QobjEvo(dict(unpaired_systems())[name]))
     assert halve(system.parts, system._modes) is None
+
+
+def _sampled(t, times, values):
+    return np.interp(t, times, values)
+
+
+def drives(scale=1.):
+    """Coefficients that contain arrays, in every way QuTiP has for it."""
+    times = np.linspace(0, 1, 11)
+    array = qutip.coefficient(scale * np.cos(times), tlist=times)
+    function = qutip.coefficient(
+        _sampled, args={"times": times, "values": scale * np.sin(times)}
+    )
+    return {
+        "array": array, "function": function, "sum": array + function,
+        "product": array * function, "conjugate": function.conj(),
+    }
+
+
+@pytest.mark.parametrize("name", drives())
+def test_drives_are_compared_exactly(name):
+    drive = drives()[name]
+    assert same_drive(drive, drives()[name])
+    assert not same_drive(drive, drives(1 + 1e-7)[name])
+    # QuTiP would add these up itself, so it is told not to.
+    oper = on(0, qutip.destroy(3))
+    system = qutip.QobjEvo(
+        [[oper, drive], [oper.dag(), drives(1 + 1e-7)[name]]], compress=False
+    )
+    assert len(CuQobjEvo(system).parts) == 3
+
+
+def _constant(t, values):
+    return 1.
+
+
+class Tagged(np.ndarray):
+    """An array that == only compares in part, like one with a unit."""
+
+
+class TaggedNumber(np.float64):
+    pass
+
+
+@pytest.mark.parametrize(["first", "second"], [
+    (np.ones(3, "float32"), np.ones(3, "float64")),
+    # Comparing these gives another array.
+    (sparse.eye_array(3), 2 * sparse.eye_array(3)),
+    # And comparing these leaves something out.
+    (np.ma.array([1, 1], mask=[0, 1]), np.ma.array([1, 1], mask=[1, 0])),
+    (np.ones(3).view(Tagged), np.ones(3).view(Tagged)),
+    (np.array([1, "a"], object), np.array([1, "a"], object)),
+    (TaggedNumber(1), TaggedNumber(1)),
+    ({1}, {True}),
+    ({1: 0}, {True: 0}),
+    # Equal, but a function can go through them in order, like a schedule.
+    ({"up": 1, "down": 2}, {"down": 2, "up": 1}),
+    ([{"up": 1, "down": 2}], [{"down": 2, "up": 1}]),
+    ({0, 8}, {8, 0}),
+], ids=[
+    "precision", "sparse", "masked", "subclass", "objects", "number", "set",
+    "keys", "order", "order inside a list", "order of a set",
+])
+def test_other_arguments_make_another_drive(first, second):
+    def drive(values):
+        return qutip.coefficient(_constant, args={"values": values})
+
+    assert same_drive(drive(first), drive(first))
+    assert not same_drive(drive(first), drive(second))

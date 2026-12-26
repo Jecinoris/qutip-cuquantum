@@ -19,6 +19,6 @@ GPU backend for QuTiP using NVIDIA cuQuantum. Targets large composite quantum sy
 - QuTiP entry point: `qutip.family` → `qutip_cuquantum.family`
 
 ## Dependencies
-- Runtime: `qutip>=5.2.1`, `cupy`, `cuquantum-python` (CUDA-version specific)
+- Runtime: `qutip>=5.4.0`, `platformdirs`, `cupy`, `cuquantum-python>=26.12` (CUDA-version specific)
 - Build: `Cython`, `setuptools`, `numpy`
 - Optional: `mpi4py` (multi-GPU), `qutip-cupy` (CuPyDense conversions)

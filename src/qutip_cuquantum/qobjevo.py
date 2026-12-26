@@ -12,7 +12,7 @@ from .operator import CuOperator
 from .callable import wrap_coeff, wrap_funcelement
 from .products import (
     append_product, elementary, factor_arrays, is_fixed,
-    place_identity, simplify
+    place_identity, same_drive, simplify
 )
 
 
@@ -27,7 +27,8 @@ class CuQobjEvo(QobjEvo):
     ----------
     parts : list
         Pairs of a coefficient, None for the constant part, and the products
-        it multiplies, see :func:`products.simplify`.
+        it multiplies, see :func:`products.simplify`. The constant part is
+        the first one.
 
     functions : list
         What has no matrix to work with, as pairs of an ``OperatorTerm`` and
@@ -35,7 +36,8 @@ class CuQobjEvo(QobjEvo):
         callback or a batch in a ``CuOperator``.
     """
     def __init__(self, qobjevo):
-        super().__init__(qobjevo.to(CuOperator))
+        # Not compressed, so that ``update`` finds the same elements again.
+        super().__init__(qobjevo.to(CuOperator), compress=False)
         self.dual = self._dims.issuper
         if self.dual:
             self.hilbert_space_dims = tuple(self.dims[0][0])
@@ -49,11 +51,21 @@ class CuQobjEvo(QobjEvo):
         """Find the products of the elements that QuTiP holds."""
         self.functions = []
         constant, driven = [], []
-        for part in self.to_list():
+        # Where to find the coefficient of each part but the constant one.
+        self._driven = []
+        for index, part in enumerate(self.to_list(sort=False)):
             if isinstance(part, Qobj):
                 constant += self._fixed_terms(part, None)
             elif isinstance(part[0], Qobj):
-                driven.append((part[1], self._fixed_terms(*part)))
+                qobj, coeff = part
+                terms = self._fixed_terms(qobj, coeff)
+                for other, others in driven:
+                    if same_drive(other, coeff):
+                        others += terms
+                        break
+                else:
+                    driven.append((coeff, terms))
+                    self._driven.append(index)
             else:
                 oper = wrap_funcelement(
                     *part, self.dual, self.hilbert_space_dims
@@ -85,7 +97,7 @@ class CuQobjEvo(QobjEvo):
         """The cuDensityMat ``Operator``, with all products in one term."""
         term, parts = OperatorTerm(dtype="complex128"), self.parts
         for index, (coeff, products) in enumerate(parts):
-            # Looked up at each call, because ``arguments`` may replace it.
+            # Looked up at each call, because ``update`` may replace it.
             callback = None if coeff is None else wrap_coeff(
                 lambda t, index=index: parts[index][0](t)
             )
@@ -138,19 +150,24 @@ class CuQobjEvo(QobjEvo):
             self.expect_ready = True
         return self.operator.compute_expectation(t, None, state.base).get()[0]
 
-    def arguments(self, _args=None, **kwargs):
+    def update(self, qobjevo):
         """
-        Change the arguments of the coefficients. The operator is not built
-        again, unless some of it is given as functions.
+        Take the coefficients of the ``QobjEvo`` that this was made from, after
+        its arguments have changed. The operator is not built again, unless
+        some of it is given as functions.
         """
-        args = {**kwargs, **(_args or {})}
-        super().arguments(args)
         if self.functions:
+            super().__init__(qobjevo.to(CuOperator), compress=False)
             self._read()
             return
-        for index, (coeff, products) in enumerate(self.parts):
-            if coeff is not None:
-                self.parts[index] = coeff.replace_arguments(args), products
+        elements = qobjevo.to_list(sort=False)
+        self.parts[1:] = [
+            (elements[index][1], products)
+            for index, (_, products) in zip(self._driven, self.parts[1:])
+        ]
+
+    def arguments(self, _args=None, **kwargs):
+        raise NotImplementedError
 
     def linear_map(self, op_mapping, *, _skip_check=False):
         raise NotImplementedError

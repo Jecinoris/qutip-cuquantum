@@ -732,13 +732,14 @@ def isequal_CuOperator(left, right, atol=-1, rtol=-1):
 
 @_data.isherm.register(CuOperator)
 def isherm(operator, tol=-1):
-    if operator.shape[0] != operator.shape[1]:
-        return False
-    # TODO: Ideally we should check simple case without merging.
-    oper = operator.to_array()
+    from .products import in_adjoint_pairs
+
     if tol < 0:
         tol = settings.core["atol"]
-    return cp.allclose(oper, oper.T.conj(), atol=tol)
+    if in_adjoint_pairs(operator.terms, operator.hilbert_space_dims, tol):
+        return True
+    # A sum may be Hermitian without such pairs, so this compares all of it.
+    return _data.isherm(_data.Dense(operator.to_array()), tol)
 
 
 @_data.identity_like.register(CuOperator)

@@ -129,8 +129,11 @@ class CuState(Data):
                 sizes, offsets = base.local_info
                 sls = tuple(slice(s, s+n) for s, n in zip(offsets, sizes))[:-1]
                 N = np.prod(sizes)
+                # QuTiP stacks the columns of a density matrix.
+                size = np.prod(hilbert_dims)
                 arr_np = (
-                    arg.to_array().reshape(hilbert_dims * 2)[sls].ravel("F")
+                    arg.to_array().reshape((size, size), order="F")
+                    .reshape(hilbert_dims * 2)[sls].ravel("F")
                 )
                 base.allocate_storage()
                 base.storage[:N] = cp.array(arr_np)
@@ -180,7 +183,8 @@ class CuState(Data):
         else:
             tensor = local_tensor
         if not as_tensor:
-            tensor = tensor.reshape(*self.shape, order="C")
+            size = np.prod(self.base.hilbert_space_dims)
+            tensor = tensor.reshape(size, -1).reshape(self.shape, order="F")
         return tensor
 
     def __neg__(self):
@@ -275,25 +279,34 @@ def inner_cuState(left, right, scalar_is_ket=False):
 
 
 @_data.mul.register(CuState)
-def mul_cuState(mat, val):
-    return mat * val
+def mul_cuState(mat, value):
+    return mat * value
+
+
+def _with_hilbert(state, dims):
+    if state.base.hilbert_space_dims == dims:
+        return state
+    return CuState(state.to_cupy(), dims, shape=state.shape)
 
 
 @_data.add.register(CuState)
 def add_cuState(left, right, scale=1.):
+    dims, others = left.base.hilbert_space_dims, right.base.hilbert_space_dims
+    # QuTiP makes some states, such as zeros, from their size alone.
+    if len(dims) == 1:
+        left = _with_hilbert(left, others)
+    elif len(others) == 1:
+        right = _with_hilbert(right, dims)
     if left.base.hilbert_space_dims != right.base.hilbert_space_dims:
-        raise ValueError(
-            f"Incompatible hilbert space: {left.base.hilbert_space_dims} "
-            f"and {right.base.hilbert_space_dims}."
-        )
+        raise ValueError(f"Incompatible hilbert space: {dims} and {others}.")
     out = left.copy()
     out.base.inplace_accumulate(right.base, scale)
     return out
 
 
 @_data.imul.register(CuState)
-def imul_cuState(mat, val):
-    mat.base.inplace_scale(val)
+def imul_cuState(mat, value):
+    mat.base.inplace_scale(value)
     return mat
 
 
