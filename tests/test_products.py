@@ -155,7 +155,11 @@ def test_combined_dissipator_stays_one():
     (4, qutip.num, MultidiagonalOperator),
     (4, lambda N: qutip.destroy(N) + qutip.create(N), MultidiagonalOperator),
     (6, lambda N: qutip.destroy(N)**2, MultidiagonalOperator),
-    (6, lambda N: qutip.position(N)**4, DenseOperator),
+    (6, lambda N: qutip.position(N)**4, MultidiagonalOperator),
+    (4, lambda N: qutip.position(N)**3, DenseOperator),
+    (18, lambda N: qutip.Qobj(np.triu(np.tri(N, k=15))),
+     MultidiagonalOperator),
+    (18, lambda N: qutip.Qobj(np.triu(np.tri(N, k=16))), DenseOperator),
 ])
 def test_storage(levels, oper, storage):
     dims = (levels, 2)

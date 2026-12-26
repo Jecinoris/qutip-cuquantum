@@ -368,8 +368,11 @@ def factor_arrays(modes, matrices, dims, dual, recorded=False):
         offsets = np.unique(np.concatenate(
             [entry.col - entry.row for entry in entries]
         )).tolist()
-        near = all(abs(offset) <= 1 for offset in offsets)
-        if size >= 4 and len(offsets) <= 3 and (near or not recorded):
+        if recorded:
+            narrow = all(abs(offset) <= 1 for offset in offsets)
+        else:
+            narrow = len(offsets) <= 16 and len(offsets) < size
+        if narrow and size >= 4:
             arrays = []
             for matrix in matrices:
                 array = np.zeros((size, len(offsets)), dtype=complex)
