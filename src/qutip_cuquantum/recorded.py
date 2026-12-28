@@ -22,7 +22,8 @@ from qutip.settings import settings
 
 from .kernels import kept_kernels
 from .products import (
-    append_product, elementary, factor_arrays, halve, place_identity
+    MOST_REPLAYED, append_product, elementary, factor_arrays, halve,
+    place_identity
 )
 from .state import CuState
 
@@ -109,10 +110,11 @@ def _driven_kernel(count):
     )
 
 
-def recordable_operator(constant, driven, dims, dual, numbers):
+def step_operator(constant, driven, dims, dual, numbers, recorded):
     """
     A cuDensityMat operator with the drives on the GPU. ``constant`` are the
     products without a coefficient, ``driven`` a list of them for each drive.
+    ``recorded`` tells whether its actions will be.
 
     What acts on the same modes becomes one operator, its drives included.
     A drive on several modes goes into the smallest of its factors.
@@ -129,7 +131,7 @@ def recordable_operator(constant, driven, dims, dual, numbers):
         drives = [drive for drive, _ in matrices if drive is not None]
         offsets, arrays = factor_arrays(
             modes, [matrix for _, matrix in matrices], dims, dual,
-            recorded=True,
+            recorded=recorded,
         )
         if not drives:
             return modes, elementary(offsets, *arrays)
@@ -184,7 +186,9 @@ class RecordedRungeKutta:
     from the same end with a smaller step size.
 
     Work is recorded when it runs for the second time, so a solve of a few
-    steps does not pay for a recording it will not use.
+    steps does not pay for a recording it will not use. A density matrix with a
+    mode of more than ``MOST_REPLAYED`` levels is never recorded: the GPU's own
+    work takes most of its time, and is faster with diagonals.
 
     Parameters
     ----------
@@ -269,6 +273,9 @@ class RecordedRungeKutta:
         system = self.system
         products = self._half if mirrored else [p for _, p in system.parts]
         self._mirrored, self._graphs = mirrored, {}
+        self._recorded = (
+            not system.dual or max(system._modes) <= MOST_REPLAYED
+        )
         # Which parts of the system are drives with something to act on.
         self._drives = [i for i, p in enumerate(products) if i and p]
         # The step size, then the values of the drives at each stage.
@@ -276,9 +283,9 @@ class RecordedRungeKutta:
             1 + self.stages * len(self._drives), "complex128"
         )
         self._numbers = cp.zeros_like(self._numbers_on_cpu)
-        self._operator = recordable_operator(
+        self._operator = step_operator(
             products[0], [products[i] for i in self._drives],
-            system._modes, system.dual, self._numbers,
+            system._modes, system.dual, self._numbers, self._recorded,
         )
         with kept_kernels(self._ctx.device_id):
             self._operator.prepare_action(self._ctx, *self._ends)
@@ -320,13 +327,13 @@ class RecordedRungeKutta:
         self._out = like.clone(cp.empty_like(like.storage))
 
     def _run(self, work, start):
-        """Do the work of a step that starts at this end: record or replay."""
+        """Do the work of a step from this end, recorded if possible."""
         graph = self._graphs.get((work, start))
         if graph is not None:
             graph.launch(self._ctx.stream)
             return
         with cp.cuda.using_allocator(self._memory.malloc):
-            if (work, start) in self._graphs:
+            if self._recorded and (work, start) in self._graphs:
                 self._ctx.stream.begin_capture()
                 try:
                     work(self, start)

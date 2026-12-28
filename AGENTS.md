@@ -116,7 +116,7 @@ with qutip_cuquantum.CuQuantumBackend(WorkStream()):
 
 - `RecordedRungeKutta`: has the interface of QuTiP's `Explicit_RungeKutta` that integrators use, and takes the same steps.
 - Each solver makes its own `WorkStream`: a recording needs a stream other than CUDA's default, and a workspace that nothing else replaces.
-- Rules for anything that is recorded: no wait for the GPU, no copy from CPU memory that is not kept, temporary arrays only from the solver's own memory pool, matrices stored in full or by the main diagonal and its neighbours.
+- Rules for anything that is recorded: no wait for the GPU, no copy from CPU memory that is not kept, temporary arrays only from the solver's own memory pool, matrices stored in full, or by the main diagonal and its neighbours on a mode of up to 256 levels. A density matrix with a larger mode is not recorded.
 - The CPU writes the step size and the drives' values into `_numbers_on_cpu`; GPU callbacks add the drives into the operators. The time passed to cuDensityMat is the index of the stage.
 - Half the operator is used if the initial state is Hermitian and `halve` finds the pairs. The kernels then add the mirror image of each derivative.
 - cuDensityMat's documentation does not say that an action can be recorded. `test_recorded.py` compares replays with ordinary calls for each kind of operator; run it on every new version of cuDensityMat.

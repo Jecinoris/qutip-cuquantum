@@ -111,13 +111,14 @@ def initial(rhs, hermitian=True):
     return CuState(state.to("dense").data, tuple(DIMS))
 
 
-def integrators(rhs, method, hermitian=True, **options):
+def integrators(rhs, method, hermitian=True, state=None, **options):
     """QuTiP's loop and the recorded one, both at the start."""
+    state = state or initial(rhs, hermitian)
     solver = SimpleNamespace(rhs=rhs)
     both = [METHODS[method](solver, OPTIONS | options) for _ in range(2)]
     super(ode._CuIntegrator, both[0])._prepare()
     for integrator in both:
-        integrator.set_state(0., initial(rhs, hermitian))
+        integrator.set_state(0., state)
     assert isinstance(both[1]._ode_solver, RecordedRungeKutta)
     return both
 
@@ -155,6 +156,51 @@ def test_same_as_qutip(method, name, hermitian):
     # From both ends of a step, and the stages between them.
     recordings = replayed(both[1])
     assert recordings == [True] * (2 if method == "CuTsit5" else 4)
+
+
+@pytest.mark.parametrize("levels", [256, 257])
+@pytest.mark.parametrize("ket", [True, False])
+def test_largest_mode_stored_by_diagonals(ket, levels):
+    b = qutip.tensor(qutip.qeye(2), qutip.destroy(levels))
+    x = qutip.tensor(qutip.sigmax(), qutip.qeye(levels))
+    # Slow enough for a few long steps in a mode of so many levels.
+    H = qutip.QobjEvo([
+        2e-2 * b.dag() * b + x, [b + b.dag(), lambda t: 0.1 * np.cos(3 * t)]
+    ])
+    rhs = -1j * H if ket else qutip.liouvillian(H, [0.02 * b])
+    state = qutip.tensor(qutip.basis(2, 0), qutip.basis(levels, levels // 2))
+    state = state if ket else state.proj()
+    state = CuState(state.to("dense").data, (2, levels))
+    both = integrators(rhs, "CuVern7", state=state, max_step=0.2)
+    check_same(both, np.linspace(0, 1.4, 11)[1:])
+    # A density matrix with a larger mode takes the same steps unrecorded.
+    recorded = ket or levels == 256
+    assert replayed(both[1]) == [recorded] * 4
+
+
+def test_larger_operator_on_two_modes():
+    # Matrices on several modes are stored in full, and may be larger.
+    b = qutip.Qobj(qutip.destroy(17), dtype="csr")
+    total = qutip.lindblad_dissipator(b) + qutip.lindblad_dissipator(b.dag())
+    both_sides = CuOperator(total.data, mode=(1, 3), hilbert_dims=(2, 17) * 2)
+    H = qutip.tensor(qutip.sigmax(), 0.1 * (b + b.dag()))
+    rhs = qutip.QobjEvo(
+        qutip.liouvillian(H) + 0.1 * qutip.Qobj(both_sides, dims=[H.dims] * 2)
+    )
+    state = qutip.basis([2, 17], [0, 8]).proj()
+    state = CuState(state.to("dense").data, (2, 17))
+    both = integrators(rhs, "CuVern7", state=state, max_step=0.2)
+    check_same(both, np.linspace(0, 1.4, 11)[1:])
+    assert replayed(both[1]) == [True] * 4
+
+
+def test_limit_is_still_needed(monkeypatch):
+    # If this fails, cuDensityMat replays diagonals of any length, and
+    # ``MOST_REPLAYED`` can go.
+    monkeypatch.setattr("qutip_cuquantum.products.MOST_REPLAYED", 1024)
+    monkeypatch.setattr("qutip_cuquantum.recorded.MOST_REPLAYED", 1024)
+    with pytest.raises((AssertionError, IntegratorException)):
+        test_largest_mode_stored_by_diagonals(False, 257)
 
 
 @method

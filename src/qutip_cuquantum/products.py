@@ -343,6 +343,11 @@ def halve(parts, dims):
     return kept
 
 
+# cuDensityMat 0.8 replays an operator stored by its diagonals wrongly if its
+# mode has more levels than this.
+MOST_REPLAYED = 256
+
+
 def factor_arrays(modes, matrices, dims, dual, recorded=False):
     """
     How cuDensityMat stores matrices that act on the same modes.
@@ -355,10 +360,12 @@ def factor_arrays(modes, matrices, dims, dual, recorded=False):
 
     A recorded action can use the main diagonal and its neighbours only. For
     any other, cuDensityMat copies a list from CPU memory in every action and
-    does not keep it, so a replay would read freed memory.
+    does not keep it, so a replay would read freed memory. A mode of more than
+    ``MOST_REPLAYED`` levels gets full matrices.
     """
     bra = [dual and mode < len(dims) // 2 for mode in modes]
-    if len(modes) == 1:
+    replayable = not recorded or dims[modes[0]] <= MOST_REPLAYED
+    if len(modes) == 1 and replayable:
         if bra[0]:
             matrices = [matrix.T for matrix in matrices]
         size = matrices[0].shape[0]
